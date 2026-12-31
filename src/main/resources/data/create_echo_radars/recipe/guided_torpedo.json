@@ -1,0 +1,7 @@
+{
+  "neoforge:conditions": [
+    { "type": "neoforge:mod_loaded", "modid": "cbcmoreshells" }
+  ],
+  "type": "create_echo_radars:guided_torpedo",
+  "category": "misc"
+}

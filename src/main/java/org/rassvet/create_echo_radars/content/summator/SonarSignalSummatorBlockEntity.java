@@ -174,10 +174,9 @@ public final class SonarSignalSummatorBlockEntity extends BlockEntity {
     }
 
     public List<SonarBlockEntity> linkedSonars(ServerLevel level) {
-        NetworkData data = NetworkData.get(level);
         List<SonarBlockEntity> sonars = new ArrayList<>();
         for (BlockPos filterer : filterers) {
-            if (filterer == null || !(level.getBlockEntity(filterer)
+            if (filterer == null || !level.isLoaded(filterer) || !(level.getBlockEntity(filterer)
                     instanceof NetworkFiltererBlockEntity)) continue;
             for (SonarBlockEntity sonar : RadarsApi.sonars(level, filterer))
                 if (!sonars.contains(sonar)) sonars.add(sonar);

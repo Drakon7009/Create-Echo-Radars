@@ -56,7 +56,7 @@ public final class SonarConfigScreen {
                         .controller(option -> EnumControllerBuilder.create(option)
                                 .enumClass(SonarPalette.class)
                                 .valueFormatter(value -> Component.translatable(
-                                        "config.create_echo_radars.palette." + value.name().toLowerCase())))
+                                        "config.create_echo_radars.palette." + value.name().toLowerCase(java.util.Locale.ROOT))))
                         .build())
                         .option(doubleOption("config.create_echo_radars.gain", 1.0,
                         () -> values.gain, value -> values.gain = value, 0.1, 2.0, 0.05))
@@ -84,8 +84,22 @@ public final class SonarConfigScreen {
                                         .enumClass(SonarGlassGridStyle.class)
                                         .valueFormatter(value -> Component.translatable(
                                                 "config.create_echo_radars.sonar_glass_grid_style."
-                                                        + value.name().toLowerCase())))
+                                                        + value.name().toLowerCase(java.util.Locale.ROOT))))
                                 .build())
+                        .option(Option.<SonarGlassColor>createBuilder()
+                                .name(Component.translatable("config.create_echo_radars.sonar_glass_color"))
+                                .description(description("config.create_echo_radars.sonar_glass_color.description"))
+                                .binding(SonarGlassColor.RED, () -> values.sonarGlassColor,
+                                        value -> values.sonarGlassColor = value)
+                                .controller(option -> EnumControllerBuilder.create(option)
+                                        .enumClass(SonarGlassColor.class)
+                                        .valueFormatter(value -> Component.translatable(
+                                                "config.create_echo_radars.sonar_glass_color."
+                                                        + value.name().toLowerCase(java.util.Locale.ROOT))))
+                                .build())
+                        .option(doubleOption("config.create_echo_radars.sonar_glass_opacity", 1.0,
+                                () -> values.sonarGlassOpacity, value -> values.sonarGlassOpacity = value,
+                                0.1, 1.0, 0.05))
                         .option(booleanOption("config.create_echo_radars.point_gaps", false,
                         () -> values.pointGaps, value -> values.pointGaps = value))
                         .option(booleanOption("config.create_echo_radars.block_sized_pixels", false,
@@ -132,7 +146,7 @@ public final class SonarConfigScreen {
                                         .enumClass(SideScanDataPosition.class)
                                         .valueFormatter(value -> Component.translatable(
                                                 "config.create_echo_radars.side_scan_data_position."
-                                                        + value.name().toLowerCase())))
+                                                        + value.name().toLowerCase(java.util.Locale.ROOT))))
                                 .build())
                         .build())
                 .build();
@@ -143,7 +157,7 @@ public final class SonarConfigScreen {
                 .name(Component.translatable("config.create_echo_radars.category.presets"))
                 .tooltip(Component.translatable("config.create_echo_radars.presets.note"));
         for (SonarConfigPreset preset : SonarConfigPreset.values()) {
-            String key = "config.create_echo_radars.preset." + preset.name().toLowerCase();
+            String key = "config.create_echo_radars.preset." + preset.name().toLowerCase(java.util.Locale.ROOT);
             category.option(ButtonOption.createBuilder()
                     .name(Component.translatable(key))
                     .text(Component.translatable("config.create_echo_radars.preset.apply"))
@@ -198,7 +212,7 @@ public final class SonarConfigScreen {
                                 .enumClass(SonarDebugRayMode.class)
                                 .valueFormatter(value -> Component.translatable(
                                         "config.create_echo_radars.debug.ray_mode."
-                                                + value.name().toLowerCase())))
+                                                + value.name().toLowerCase(java.util.Locale.ROOT))))
                         .build())
                 .option(booleanOption("config.create_echo_radars.debug.trace_time_10s", false,
                         () -> values.traceTimeProfiling, value -> values.traceTimeProfiling = value))
@@ -268,6 +282,7 @@ public final class SonarConfigScreen {
         ClientConfig.save(values.palette, values.gain, values.speckle,
                 values.sonarGlassMinimumDistance,
                 values.sonarGlassActivationDistance, values.sonarGlassGridStyle,
+                values.sonarGlassColor, values.sonarGlassOpacity,
                 values.pointGaps,
                 values.blockSizedPixels,
                 values.oldPixelLifetimeTicks, values.mechanicalPixelLifetimeTicks,
@@ -294,6 +309,8 @@ public final class SonarConfigScreen {
                 ClientConfig.sonarGlassActivationDistance();
         private SonarGlassGridStyle sonarGlassGridStyle =
                 ClientConfig.sonarGlassGridStyle();
+        private SonarGlassColor sonarGlassColor = ClientConfig.sonarGlassColor();
+        private double sonarGlassOpacity = ClientConfig.sonarGlassOpacity();
         private boolean pointGaps = ClientConfig.pointGaps();
         private boolean blockSizedPixels = ClientConfig.blockSizedPixels();
         private int oldPixelLifetimeTicks = ClientConfig.oldPixelLifetimeTicks();

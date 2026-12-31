@@ -6,11 +6,12 @@ import com.happysg.radar.block.arad.rwr.RwrTargetReference;
 import com.happysg.radar.block.behavior.networks.INetworkNode;
 import com.happysg.radar.block.behavior.networks.NetworkData;
 import com.happysg.radar.block.radar.behavior.IRadar;
-import com.happysg.radar.block.radar.behavior.RadarScanningBlockBehavior;
 import com.happysg.radar.block.radar.track.RadarTrack;
 import com.happysg.radar.api.physics.RadarPhysics;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.infrastructure.config.AllConfigs;
+import com.simibubi.create.foundation.utility.CreateLang;
+import org.rassvet.create_echo_radars.compat.SonarReadout;
 import com.simibubi.create.foundation.blockEntity.behaviour.BlockEntityBehaviour;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -27,6 +28,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
@@ -74,7 +76,6 @@ public class SonarBlockEntity extends KineticBlockEntity
     private static final int ENTITY_VISIBILITY_CACHE_TICKS = 100;
     private final SonarEntityVisibilityCache entityVisibilityCache =
             new SonarEntityVisibilityCache(ENTITY_VISIBILITY_CACHE_TICKS);
-    private RadarScanningBlockBehavior scanningBehavior;
     private RadarDetectionSettings detectionSettings = new RadarDetectionSettings(true, true, true, true, true, true, true);
     private int range = MAX_RANGE;
     private int horizontalSector;
@@ -99,12 +100,23 @@ public class SonarBlockEntity extends KineticBlockEntity
     }
 
     @Override
+    public boolean addToGoggleTooltip(List<Component> tooltip, boolean isPlayerSneaking) {
+        super.addToGoggleTooltip(tooltip, isPlayerSneaking);
+        SonarReadout.append(this, isPlayerSneaking, line -> CreateLang.builder().add(line).forGoggles(tooltip));
+        return true;
+    }
+
+    /** Both the open menu and its final settings packet must use the transformed position. */
+    public boolean canConfigure(Player player) {
+        return !isRemoved() && level != null && level == player.level() && !player.isSpectator()
+                && player.distanceToSqr(RadarPhysics.worldPosition(level, Vec3.atCenterOf(worldPosition))) <= 64;
+    }
+
+    @Override
     public void addBehaviours(List<BlockEntityBehaviour> behaviours) {
-        scanningBehavior = new RadarScanningBlockBehavior(this);
-        scanningBehavior.setTrackExpiration(40);
-        scanningBehavior.setYRange(MAX_RANGE);
-        scanningBehavior.setScanFlags(false, true, false, false, false, false, false);
-        behaviours.add(scanningBehavior);
+        // Contacts come from each acoustic ping. The default radar behaviour scans
+        // only a horizontal sector and would discard the downward and rear beams.
+        super.addBehaviours(behaviours);
     }
 
     @Override
@@ -125,21 +137,12 @@ public class SonarBlockEntity extends KineticBlockEntity
             if (!level.isClientSide && level.getGameTime() % 20 == 0) setChanged();
         }
 
-        updateScanner();
         if (level.isClientSide) return;
-        if (getSonarType() == SonarType.MECHANICAL_IMAGING_C && isRunning()) {
-            for (float scanAngle : SonarRotation.crossedScanSteps(
-                    previousMechanicalAngle, mechanicalAngle, mechanicalSpeed,
-                    SonarRotation.MECHANICAL_SCAN_STEP_DEGREES)) {
-                SonarOrientation unTilted = unTiltedOrientation(scanAngle);
-                SonarOrientation scanOrientation = applyTilt(unTilted, tiltAngle);
-                Vec3 localCenter = Vec3.atCenterOf(worldPosition);
-                Vec3 worldCenter = RadarPhysics.worldPosition(level, localCenter);
-                Vec3 scanOrigin = emitterPosition(worldCenter, getSonarType(), unTilted, scanAngle);
-                scanEntitiesAtScanStart(scanOrigin, scanOrientation, getSonarRange(),
-                        Math.round(SonarRotation.MECHANICAL_SCAN_STEP_DEGREES),
-                        verticalSector, autoHeight);
-            }
+        if (!canTrack()) {
+            entityTracks.clear();
+            entityVisibilityCache.clear();
+        } else if (getSonarType() == SonarType.MECHANICAL_IMAGING_C) {
+            scanMechanicalContacts(previousMechanicalAngle, mechanicalAngle, mechanicalSpeed);
         }
         SonarScanManager.get((net.minecraft.server.level.ServerLevel) level).touch(this);
     }
@@ -162,73 +165,95 @@ public class SonarBlockEntity extends KineticBlockEntity
         }
     }
 
+    void scanMechanicalContacts(float previousAngle, float angle, float speed) {
+        if (level == null || level.isClientSide || previousAngle == angle) return;
+        if (!ServerConfig.entityOcclusionCheck()) entityVisibilityCache.clear();
+        int scanRange = getSonarRange();
+        var sweep = new MechanicalContactSweep(displayOrigin(), baseOrientation(), previousAngle,
+                angle, speed, scanRange, verticalSector, tiltAngle,
+                displayYRange(scanRange, autoHeight, verticalSector, tiltAngle));
+        var bounds = sweep.bounds();
+        Set<String> seen = new HashSet<>();
+        // Query each source once, even when a fast shaft crosses many terrain samples.
+        for (Entity entity : level.getEntities((Entity) null, bounds, Entity::isAlive)) {
+            if (!detects(com.happysg.radar.block.radar.track.TrackCategory.get(entity))) continue;
+            Vec3 target = entity.getBoundingBox().getCenter();
+            Vec3 origin = sweep.emitterFor(target);
+            if (origin == null || !waterAt(BlockPos.containing(origin))) continue;
+            String id = entity.getUUID().toString();
+            if (!isEntityVisible(id, origin, target)) continue;
+            seen.add(id);
+            recordEntity(entity, id, target);
+        }
+        if (detectionSettings.sable()) {
+            for (RadarTrack ship : SableSonarCompat.scanShipTracks(level, worldPosition, bounds, (id, target) -> {
+                Vec3 origin = sweep.emitterFor(target);
+                return origin != null && waterAt(BlockPos.containing(origin))
+                        && isSableTrackVisible(id, origin, target);
+            })) {
+                seen.add(ship.id());
+                entityTracks.put(ship.id(), ship);
+            }
+        }
+        // Revisit the old bearing even when a target moved beyond range or elevation.
+        MechanicalTrackLatch.clearMissingSweptTracks(entityTracks, seen, track -> sweep.crosses(track.position()));
+        entityVisibilityCache.prune(level.getGameTime());
+    }
+
     void scanEntitiesAtScanStart(Vec3 origin, SonarOrientation orientation,
                                  int scanRange, int horizontalAngle, int verticalAngle,
-                                 boolean scanAutoHeight) {
+                                 SideScanGeometry.Emitters sides) {
         if (level == null || level.isClientSide) return;
-        boolean mechanical = getSonarType() == SonarType.MECHANICAL_IMAGING_C;
-        if (!mechanical) {
-            entityTracks.entrySet().removeIf(entry ->
-                    level.getGameTime() - entry.getValue().scannedTime() > 20);
-        }
         if (!isRunning()) {
+            entityTracks.clear();
             entityVisibilityCache.clear();
             return;
         }
         if (!ServerConfig.entityOcclusionCheck()) entityVisibilityCache.clear();
 
-        long gameTime = level.getGameTime();
-        Set<String> seenInSector = mechanical ? new HashSet<>() : Set.of();
-        int scanYRange = displayYRange(scanRange, scanAutoHeight, verticalAngle, tiltAngle);
-        net.minecraft.world.phys.AABB bounds = new net.minecraft.world.phys.AABB(origin, origin).inflate(scanRange);
-        for (Entity entity : level.getEntities((Entity) null, bounds, Entity::isAlive)) {
+        var volume = SonarContactVolume.of(getSonarType(), origin, orientation, scanRange,
+                horizontalAngle, verticalAngle, tiltAngle, sides);
+        Set<String> seen = new HashSet<>();
+        for (Entity entity : level.getEntities((Entity) null, volume.bounds(), Entity::isAlive)) {
             if (!detects(com.happysg.radar.block.radar.track.TrackCategory.get(entity))) continue;
             Vec3 target = entity.getBoundingBox().getCenter();
-            Vec3 relative = target.subtract(origin);
-            if (!insideScanVolume(relative, orientation, horizontalAngle, verticalAngle, scanRange)) continue;
-            if (scanAutoHeight && Math.abs(SonarMath.project(relative, orientation).up()) > scanYRange) continue;
-            String entityId = entity.getUUID().toString();
-            if (!isEntityVisible(entityId, origin, target)) {
-                entityTracks.remove(entityId);
-                continue;
+            Vec3 source = volume.sourceFor(target);
+            if (source == null) continue;
+            String id = entity.getUUID().toString();
+            if (!isEntityVisible(id, source, target)) continue;
+            seen.add(id);
+            recordEntity(entity, id, target);
+        }
+        if (detectionSettings.sable()) {
+            for (RadarTrack ship : SableSonarCompat.scanShipTracks(level, worldPosition, volume.bounds(), (id, target) -> {
+                Vec3 source = volume.sourceFor(target);
+                return source != null && isSableTrackVisible(id, source, target);
+            })) {
+                seen.add(ship.id());
+                entityTracks.put(ship.id(), ship);
             }
-            if (mechanical) seenInSector.add(entityId);
-            entityTracks.compute(entityId, (id, track) -> {
-                if (track == null) {
-                    RadarTrack created = new RadarTrack(entity);
-                    created.setPosition(target);
-                    return created;
-                }
-                track.updateRadarTrack(entity);
-                track.setPosition(target);
-                return track;
-            });
         }
-        if (mechanical) {
-            MechanicalTrackLatch.clearMissingSweptTracks(entityTracks, seenInSector,
-                    track -> insideScanVolume(track.position().subtract(origin), orientation,
-                            horizontalAngle, verticalAngle, scanRange));
-        }
-        entityVisibilityCache.prune(gameTime);
+        // Every live beam was visited. No stale tracks survive a new pulse.
+        entityTracks.keySet().retainAll(seen);
+        entityVisibilityCache.prune(level.getGameTime());
     }
 
-    private void updateScanner() {
-        if (scanningBehavior == null) return;
-        Vec3 forward = worldForward();
-        scanningBehavior.setRange(getSonarRange());
-        scanningBehavior.setFov(horizontalSector);
-        scanningBehavior.setYRange(displayYRange());
-        scanningBehavior.setScanPos(emitterPosition());
-        scanningBehavior.setAngle((Math.toDegrees(Math.atan2(forward.x, forward.z)) + 360) % 360);
-        scanningBehavior.setRunning(isRunning());
+    private void recordEntity(Entity entity, String entityId, Vec3 target) {
+        entityTracks.compute(entityId, (id, track) -> {
+            if (track == null) track = new RadarTrack(entity);
+            else track.updateRadarTrack(entity);
+            track.setPosition(target);
+            return track;
+        });
+    }
+
+    private boolean canTrack() {
+        return isRunning() && (!(level instanceof ServerLevel server)
+                || !SonarScanManager.get(server).dry(worldPosition));
     }
 
     public int displayYRange() {
         return displayYRange(getSonarRange(), autoHeight, verticalSector, tiltAngle);
-    }
-
-    private static int displayYRange(int range, boolean autoHeight) {
-        return displayYRange(range, autoHeight, 20, 0);
     }
 
     private static int displayYRange(int range, boolean autoHeight, int verticalAngle, int tiltAngle) {
@@ -326,55 +351,51 @@ public class SonarBlockEntity extends KineticBlockEntity
 
     public boolean isEmitterSubmerged() {
         if (level == null) return false;
-        if (level.getFluidState(worldPosition).is(FluidTags.WATER)) return true;
+        // A waterlogged housing can face air or a solid wall. Check the same
+        // world-space emitter cells as the acoustic trace, including on moving builds.
         if (getSonarType() != SonarType.SIDE_SCAN_D) {
-            return level.getFluidState(BlockPos.containing(emitterPosition())).is(FluidTags.WATER);
+            return waterAt(BlockPos.containing(emitterPosition()));
         }
+        return activeSideEmitters() != SideScanGeometry.Emitters.NONE;
+    }
+
+    public SideScanGeometry.Emitters activeSideEmitters() {
+        if (getSonarType() != SonarType.SIDE_SCAN_D) return SideScanGeometry.Emitters.BOTH;
+        if (level == null) return SideScanGeometry.Emitters.NONE;
         Vec3 center = emitterPosition();
         Vec3 forward = unTiltedOrientation().forward().scale(SideScanGeometry.EMITTER_FORWARD_OFFSET);
-        return level.getFluidState(BlockPos.containing(center.add(forward))).is(FluidTags.WATER)
-                || level.getFluidState(BlockPos.containing(center.subtract(forward))).is(FluidTags.WATER);
+        return SideScanGeometry.Emitters.submerged(waterAt(BlockPos.containing(center.add(forward))),
+                waterAt(BlockPos.containing(center.subtract(forward))));
+    }
+
+    private boolean waterAt(BlockPos pos) {
+        BlockState state;
+        if (level instanceof ServerLevel server) {
+            var chunk = SonarScanManager.loadedChunk(server, pos);
+            if (chunk == null) return false;
+            state = chunk.getBlockState(pos);
+        } else {
+            if (!level.hasChunkAt(pos)) return false;
+            state = level.getBlockState(pos);
+        }
+        return state.getFluidState().is(FluidTags.WATER)
+                && SonarChunkReader.classify(state, pos).type() == SonarChunkReader.CellType.WATER;
     }
 
     @Override
     public Collection<RadarTrack> getTracks() {
-        if (scanningBehavior == null) return entityTracks.values().stream().filter(track -> detects(track.trackCategory())).toList();
-        Vec3 origin = emitterPosition();
-        SonarOrientation orientation = orientation();
-        java.util.stream.Stream<RadarTrack> sableTracks = (getSonarType() == SonarType.MECHANICAL_IMAGING_C
-                ? java.util.stream.Stream.<RadarTrack>empty()
-                : scanningBehavior.getRadarTracks().stream())
-                .filter(track -> insideScanVolume(track.position().subtract(origin), orientation,
-                        horizontalSector, verticalSector, getSonarRange()))
-                .filter(track -> !autoHeight
-                        || Math.abs(SonarMath.project(track.position().subtract(origin), orientation).up())
-                        <= displayYRange())
-                .filter(track -> isSableTrackVisible(track.id(), origin, track.position()));
-        return java.util.stream.Stream.concat(entityTracks.values().stream(), sableTracks)
-                .filter(track -> detects(track.trackCategory()))
-                .collect(java.util.stream.Collectors.toMap(RadarTrack::id, track -> track,
-                        (first, second) -> first))
-                .values();
-    }
-
-    private boolean insideScanVolume(Vec3 relative, SonarOrientation orientation,
-                                     int horizontalAngle, int verticalAngle, int scanRange) {
-        if (relative.length() > scanRange) return false;
-        if (getSonarType() != SonarType.SIDE_SCAN_D) {
-            return SonarMath.insideCone(relative, orientation,
-                    horizontalAngle, verticalAngle, scanRange);
+        if (entityTracks.isEmpty() || !canTrack()) return List.of();
+        if (getSonarType() == SonarType.SIDE_SCAN_D) {
+            var sides = activeSideEmitters();
+            if (sides != SideScanGeometry.Emitters.BOTH) {
+                // A network reader may run between a block change and the next scan.
+                var volume = SonarContactVolume.of(getSonarType(), emitterPosition(), orientation(),
+                        getSonarRange(), horizontalSector, verticalSector, tiltAngle, sides);
+                return entityTracks.values().stream().filter(track -> volume.sourceFor(track.position()) != null)
+                        .toList();
+            }
         }
-        if (relative.lengthSqr() < 1.0e-8) return true;
-        Vec3 direction = relative.normalize();
-        Vec3 negativeCenter = SideScanGeometry.beamOrientation(orientation,
-                -SideScanGeometry.CENTER_YAW_DEGREES, tiltAngle).forward();
-        Vec3 positiveCenter = SideScanGeometry.beamOrientation(orientation,
-                SideScanGeometry.CENTER_YAW_DEGREES, tiltAngle).forward();
-        double halfDiagonal = Math.toRadians(Math.min(89,
-                Math.hypot(horizontalAngle, verticalAngle) * 0.5));
-        double threshold = Math.cos(halfDiagonal);
-        return direction.dot(negativeCenter) >= threshold
-                || direction.dot(positiveCenter) >= threshold;
+        return List.copyOf(entityTracks.values());
     }
 
     private boolean isEntityVisible(String entityId, Vec3 origin, Vec3 target) {
@@ -398,6 +419,9 @@ public class SonarBlockEntity extends KineticBlockEntity
 
     private boolean hasClearEntityRay(Vec3 entityPosition, Vec3 sonarPosition,
                                       @Nullable String ignoredSableTrackId) {
+        if (level instanceof ServerLevel server && !rayChunksLoaded(server, entityPosition, sonarPosition)) {
+            return false;
+        }
         ClipContext context = new ClipContext(entityPosition, sonarPosition,
                 ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty());
         if (ignoredSableTrackId != null) {
@@ -405,6 +429,22 @@ public class SonarBlockEntity extends KineticBlockEntity
         }
         BlockHitResult hit = level.clip(context);
         return hit.getType() == HitResult.Type.MISS;
+    }
+
+    static boolean rayChunksLoaded(ServerLevel level, Vec3 from, Vec3 to) {
+        // Use the same endpoint expansion and corner tie order as Level.clip.
+        // A rectangle check would hide valid tracks near unloaded neighbours.
+        class ColumnCheck {
+            int x = Integer.MIN_VALUE, z = Integer.MIN_VALUE;
+
+            Boolean visit(BlockPos pos) {
+                if (x == pos.getX() >> 4 && z == pos.getZ() >> 4) return null;
+                x = pos.getX() >> 4;
+                z = pos.getZ() >> 4;
+                return SonarScanManager.loadedChunk(level, pos) == null ? Boolean.FALSE : null;
+            }
+        }
+        return BlockGetter.traverseBlocks(from, to, new ColumnCheck(), ColumnCheck::visit, ignored -> Boolean.TRUE);
     }
 
     private static SonarEntityVisibilityCache.Cell visibilityCell(BlockPos pos) {
@@ -467,7 +507,7 @@ public class SonarBlockEntity extends KineticBlockEntity
                                  int newVerticalSector, int newTiltAngle, boolean newAutoHeight,
                                  boolean newMirrorDisplay) {
         SonarType type = getSonarType();
-        if (player.distanceToSqr(Vec3.atCenterOf(worldPosition)) > 64
+        if (!canConfigure(player)
                 || newRange < MIN_RANGE || newRange > ServerConfig.maximumSonarRange()
                 || newHorizontalSector < MIN_ANGLE
                 || newHorizontalSector > type.maximumHorizontalAngle()
@@ -531,7 +571,7 @@ public class SonarBlockEntity extends KineticBlockEntity
         if (!(level instanceof ServerLevel serverLevel)) return MonitorRadarData.empty();
         SonarScanManager manager = SonarScanManager.get(serverLevel);
         manager.touch(this);
-        return RadarsApi.data(manager.snapshot(worldPosition));
+        return manager.monitorData(worldPosition);
     }
 
     @Override
@@ -550,9 +590,6 @@ public class SonarBlockEntity extends KineticBlockEntity
     public void applyRadarDetectionSettings(RadarDetectionSettings settings) {
         if (settings == null) return;
         detectionSettings = settings;
-        // Other entity types are collected by the acoustic scanner above.
-        if (scanningBehavior != null)
-            scanningBehavior.setScanFlags(false, settings.sable(), false, false, false, false, false);
         entityTracks.values().removeIf(track -> !detects(track.trackCategory()));
     }
 
@@ -634,10 +671,11 @@ public class SonarBlockEntity extends KineticBlockEntity
 
     private void reconcileDataLinkPosition() {
         if (level == null || dataLinkFiltererPos == null) return;
-        if (dataLinkPos != null && level.getBlockState(dataLinkPos)
+        if (dataLinkPos != null && level.hasChunkAt(dataLinkPos) && level.getBlockState(dataLinkPos)
                 .is(org.rassvet.create_echo_radars.CreateEchoRadars.SONAR_DATA_LINK.get())) return;
         for (Direction direction : Direction.values()) {
             BlockPos candidate = worldPosition.relative(direction);
+            if (!level.hasChunkAt(candidate)) continue;
             BlockState state = level.getBlockState(candidate);
             if (state.is(org.rassvet.create_echo_radars.CreateEchoRadars.SONAR_DATA_LINK.get())
                     && state.getValue(SonarDataLinkBlock.FACING) == direction) {

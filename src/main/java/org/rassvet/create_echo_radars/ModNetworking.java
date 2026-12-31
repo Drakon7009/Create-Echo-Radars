@@ -11,7 +11,9 @@ import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 import org.rassvet.create_echo_radars.config.ServerConfig;
 import org.rassvet.create_echo_radars.config.SyncedServerConfig;
-import org.rassvet.create_echo_radars.content.sonar.SonarBlockEntity;
+import org.rassvet.create_echo_radars.content.glass.SonarGlassNetworkManager;
+import org.rassvet.create_echo_radars.content.glass.VirtualGlassPayload;
+import org.rassvet.create_echo_radars.content.sonar.SonarMenu;
 import org.rassvet.create_echo_radars.content.sonar.SonarType;
 import org.rassvet.create_echo_radars.performance.PerformanceNetworking;
 import org.rassvet.create_echo_radars.performance.PerformanceTestBuild;
@@ -21,6 +23,7 @@ public final class ModNetworking {
 
     public static void register(IEventBus modBus) {
         modBus.addListener(ModNetworking::registerPayloads);
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(SonarGlassNetworkManager::onChunkSent);
     }
 
     private static void registerPayloads(RegisterPayloadHandlersEvent event) {
@@ -33,6 +36,8 @@ public final class ModNetworking {
                         ServerConfigSnapshotPayload.STREAM_CODEC, ServerConfigSnapshotPayload::handle)
                 .playToClient(SonarGlassPulsePayload.TYPE,
                         SonarGlassPulsePayload.STREAM_CODEC, SonarGlassPulsePayload::handle);
+        registrar.versioned("glass-2").optional().playToClient(VirtualGlassPayload.TYPE,
+                VirtualGlassPayload.STREAM_CODEC, VirtualGlassPayload::handle);
         if (PerformanceTestBuild.enabled()) PerformanceNetworking.register(registrar);
     }
 
@@ -123,7 +128,9 @@ public final class ModNetworking {
 
         private static void handle(UpdateSonarSettingsPayload payload, IPayloadContext context) {
             context.enqueueWork(() -> {
-                if (context.player().level().getBlockEntity(payload.pos) instanceof SonarBlockEntity sonar) {
+                if (!(context.player().containerMenu instanceof SonarMenu menu)) return;
+                var sonar = menu.getSonar();
+                if (sonar != null && sonar.getBlockPos().equals(payload.pos)) {
                     sonar.applySettings(context.player(), payload.range, payload.horizontalSector,
                             payload.verticalSector, payload.tiltAngle, payload.autoHeight, payload.mirrorDisplay);
                 }

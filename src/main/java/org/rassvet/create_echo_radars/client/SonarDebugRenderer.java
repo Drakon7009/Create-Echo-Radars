@@ -33,6 +33,7 @@ import org.rassvet.create_echo_radars.content.sonar.SideScanHitFilter;
 import org.rassvet.create_echo_radars.content.sonar.NearbyBlockTracker;
 import org.rassvet.create_echo_radars.content.sonar.SonarAdaptiveTracePlan;
 import org.rassvet.create_echo_radars.content.sonar.SonarBlockEntity;
+import org.rassvet.create_echo_radars.content.sonar.SonarContactVolume;
 import org.rassvet.create_echo_radars.content.sonar.SonarOrientation;
 import org.rassvet.create_echo_radars.content.sonar.SonarRangeLimit;
 import org.rassvet.create_echo_radars.content.sonar.SonarType;
@@ -58,6 +59,15 @@ public final class SonarDebugRenderer {
     private static AnglePreview anglePreview;
 
     private SonarDebugRenderer() {}
+
+    public static void clearLevel() {
+        selectedPos = null;
+        selectedDimension = null;
+        tracedRays.clear();
+        lastTraceTick = Long.MIN_VALUE;
+        lastRayMode = null;
+        anglePreview = null;
+    }
 
     public static boolean toggleAnglePreview(SonarBlockEntity sonar, int range,
                                              int horizontalSector, int verticalSector, int tiltAngle) {
@@ -127,10 +137,10 @@ public final class SonarDebugRenderer {
     }
 
     public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+        if (!event.getLevel().isClientSide() || event.getLevel() != Minecraft.getInstance().level
+                || !event.getItemStack().is(CreateEchoRadars.SONAR_DEBUG_TOOL.get())) return;
         var clicked = event.getLevel().getBlockEntity(event.getPos());
-        if (!event.getLevel().isClientSide()
-                || !event.getItemStack().is(CreateEchoRadars.SONAR_DEBUG_TOOL.get())
-                || !(clicked instanceof SonarBlockEntity
+        if (!(clicked instanceof SonarBlockEntity
                 || clicked instanceof SonarSignalSummatorBlockEntity)) {
             return;
         }
@@ -205,8 +215,8 @@ public final class SonarDebugRenderer {
                 int verticalSector = sonar.getVerticalSector();
                 List<Ray> nextRays = new ArrayList<>();
                 if (rayMode.tracesAnything()) {
-                    nextRays.addAll(traceRays(level, origin, orientation, range, sector, verticalSector,
-                            sonar.getTiltAngle(), sonar.getSonarType(), rayMode));
+                    nextRays.addAll(traceRays(level, sonar.getBlockPos(), origin, orientation, range, sector, verticalSector,
+                            sonar.getTiltAngle(), sonar.getSonarType(), sonar.activeSideEmitters(), rayMode));
                 }
                 if (rayMode == SonarDebugRayMode.ALL && SyncedServerConfig.entityOcclusionCheck()) {
                     nextRays.addAll(traceEntityVisibilityRays(level, sonar, origin, orientation,
@@ -249,10 +259,10 @@ public final class SonarDebugRenderer {
                 sonar.getSonarType(), List.of(), false);
     }
 
-    private static List<Ray> traceRays(Level level, Vec3 origin, SonarOrientation orientation,
+    private static List<Ray> traceRays(Level level, BlockPos sourceBlock, Vec3 origin, SonarOrientation orientation,
                                        int range, int sector, int verticalSector,
                                        int tiltAngle, SonarType sonarType,
-                                       SonarDebugRayMode rayMode) {
+                                       SideScanGeometry.Emitters sideEmitters, SonarDebugRayMode rayMode) {
         int horizontalBeams = SyncedServerConfig.horizontalBeams(sonarType);
         int verticalBeams = SyncedServerConfig.verticalBeams(sonarType);
         SonarAdaptiveTracePlan.Settings settings = SonarAdaptiveTracePlan.settings(
@@ -263,7 +273,7 @@ public final class SonarDebugRenderer {
         List<RayPlan> pending = new ArrayList<>(horizontalBeams * verticalBeams);
         if (sonarType == SonarType.SIDE_SCAN_D) {
             for (SonarAdaptiveTracePlan.Leaf leaf :
-                    SideScanGeometry.createLeaves(horizontalBeams, verticalBeams)) {
+                    SideScanGeometry.createLeaves(horizontalBeams, verticalBeams, sideEmitters)) {
                 pending.add(new RayPlan(leaf, 0, range));
             }
         } else {
@@ -287,7 +297,7 @@ public final class SonarDebugRenderer {
                     ? origin.add(orientation.forward().scale(
                     SideScanGeometry.emitterForwardOffset(plan.leaf)))
                     : origin;
-            SableSonarCompat.Snapshot sableSnapshot = SableSonarCompat.capture(level, rayOrigin,
+            SableSonarCompat.Snapshot sableSnapshot = SableSonarCompat.captureFromBlock(level, sourceBlock, rayOrigin,
                     orientation, range,
                     sonarType == SonarType.SIDE_SCAN_D ? 180 : sector,
                     sonarType == SonarType.SIDE_SCAN_D ? 180 : verticalSector,
@@ -364,39 +374,31 @@ public final class SonarDebugRenderer {
                                                         Vec3 origin, SonarOrientation orientation,
                                                         int range, int sector, int verticalSector) {
         List<Ray> rays = new ArrayList<>();
-        var bounds = new net.minecraft.world.phys.AABB(origin, origin).inflate(range);
-        for (Entity entity : level.getEntities((Entity) null, bounds, Entity::isAlive)) {
-            Vec3 target = entity.getBoundingBox().getCenter();
-            Vec3 relative = target.subtract(origin);
-            if (!org.rassvet.create_echo_radars.content.sonar.SonarMath.insideCone(
-                    relative, orientation, sector, verticalSector, range)) continue;
-            if (sonar.isAutoHeight()
-                    && Math.abs(org.rassvet.create_echo_radars.content.sonar.SonarMath
-                    .project(relative, orientation).up()) > sonar.displayYRange()) continue;
-            BlockHitResult hit = level.clip(new ClipContext(origin, target,
-                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty()));
-            boolean blocked = hit.getType() != HitResult.Type.MISS;
-            rays.add(new Ray(origin, blocked ? hit.getLocation() : target, blocked,
-                    0, 0, 1, RayKind.ENTITY));
+        if (!sonar.isRunning()) return rays;
+        var volume = SonarContactVolume.of(sonar.getSonarType(), origin, orientation, range,
+                sector, verticalSector, sonar.getTiltAngle(), sonar.activeSideEmitters());
+        for (Entity entity : level.getEntities((Entity) null, volume.bounds(), Entity::isAlive)) {
+            addVisibilityRay(rays, level, volume, entity.getBoundingBox().getCenter(), null);
         }
         for (SableSonarCompat.VisibilityTarget construction :
-                SableSonarCompat.visibilityTargets(level, origin)) {
-            Vec3 target = construction.position();
-            Vec3 relative = target.subtract(origin);
-            if (!org.rassvet.create_echo_radars.content.sonar.SonarMath.insideCone(
-                    relative, orientation, sector, verticalSector, range)) continue;
-            if (sonar.isAutoHeight()
-                    && Math.abs(org.rassvet.create_echo_radars.content.sonar.SonarMath
-                    .project(relative, orientation).up()) > sonar.displayYRange()) continue;
-            ClipContext context = new ClipContext(target, origin,
-                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty());
-            SableSonarCompat.ignoreTrackedSubLevel(context, construction.id());
-            BlockHitResult hit = level.clip(context);
-            boolean blocked = hit.getType() != HitResult.Type.MISS;
-            rays.add(new Ray(origin, blocked ? hit.getLocation() : target, blocked,
-                    0, 0, 1, RayKind.ENTITY));
+                SableSonarCompat.visibilityTargets(level, sonar.getBlockPos())) {
+            addVisibilityRay(rays, level, volume, construction.position(), construction.id());
         }
         return rays;
+    }
+
+    private static void addVisibilityRay(List<Ray> rays, Level level, SonarContactVolume volume,
+                                         Vec3 target, @org.jetbrains.annotations.Nullable String shipId) {
+        Vec3 source = volume.sourceFor(target);
+        if (source == null) return;
+        // Match the server clipping direction, including the ignored target hull.
+        ClipContext context = new ClipContext(target, source,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty());
+        if (shipId != null) SableSonarCompat.ignoreTrackedSubLevel(context, shipId);
+        BlockHitResult hit = level.clip(context);
+        boolean blocked = hit.getType() != HitResult.Type.MISS;
+        rays.add(new Ray(source, blocked ? hit.getLocation() : target, blocked,
+                0, 0, 1, RayKind.ENTITY));
     }
 
     private static Vec3 direction(SonarOrientation orientation, SonarAdaptiveTracePlan.Settings settings,
@@ -479,19 +481,6 @@ public final class SonarDebugRenderer {
         RenderSystem.enableCull();
         RenderSystem.disableBlend();
         poseStack.popPose();
-    }
-
-    static void drawPreviewShell(Matrix4f matrix, Vec3 origin, SonarOrientation orientation,
-                                 double fixedLength, int sector, int verticalSector,
-                                 int tiltAngle, SonarType sonarType) {
-        Matrix4f guiMatrix = new Matrix4f(matrix);
-        // Block-model rendering accepts a wide 3D depth range, while the GUI
-        // position-color pass can clip those same transformed vertices. Keep
-        // the model's projected X/Y but place every translucent face on a
-        // stable GUI depth, as the old visible 2D preview did.
-        guiMatrix.m02(0).m12(0).m22(0).m32(30);
-        drawSonarShell(guiMatrix, origin, orientation, fixedLength, sector, verticalSector, tiltAngle,
-                sonarType, Vec3.ZERO, false);
     }
 
     private static void drawSonarShell(Matrix4f matrix, Vec3 origin, SonarOrientation orientation,

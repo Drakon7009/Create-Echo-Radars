@@ -1,5 +1,6 @@
 package org.rassvet.create_echo_radars.mixin;
 
+import com.google.common.collect.MapMaker;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -15,12 +16,10 @@ import org.rassvet.create_echo_radars.CreateEchoRadars;
 import org.rassvet.create_echo_radars.content.glass.SonarGlass;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
-import java.util.Collections;
-import java.util.EnumSet;
-import java.util.Map;
-import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
  * Copycats normally removes every quad on a face hidden by an adjacent block.
@@ -32,14 +31,18 @@ import java.util.WeakHashMap;
         "com.copycatsplus.copycats.foundation.copycat.model.neoforge.CopycatModelNeoForge",
         remap = false)
 public abstract class CopycatSonarGlassOcclusionMixin {
+    @Unique
     private static final ResourceLocation SONAR_GLASS_FILTER =
             ResourceLocation.fromNamespaceAndPath(
                     CreateEchoRadars.MOD_ID, "block/sonar_glass_filter");
-    private static final Map<CopycatModelNeoForge.OcclusionData,
-            EnumSet<Direction>> FILTER_ONLY_FACES =
-            Collections.synchronizedMap(new WeakHashMap<>());
+    // OcclusionData belongs to one model build. Keep its identity weakly and
+    // store the six faces as a bit mask so chunk builders can read concurrently.
+    @Unique
+    private static final ConcurrentMap<CopycatModelNeoForge.OcclusionData, Integer> FILTER_ONLY_FACES =
+            new MapMaker().weakKeys().makeMap();
 
     @WrapOperation(
+            require = 0,
             method = "gatherOcclusionData(Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;Lcom/copycatsplus/copycats/foundation/copycat/model/neoforge/CopycatModelNeoForge$OcclusionData;Lcom/copycatsplus/copycats/foundation/copycat/ICopycatBlock;)V",
             at = @At(
                     value = "INVOKE",
@@ -57,16 +60,14 @@ public abstract class CopycatSonarGlassOcclusionMixin {
                 material, oppositeFace);
         if (hidden && SonarGlass.isGlass(neighbourState)
                 && neighbourState.getBlock() == material.getBlock()) {
-            synchronized (FILTER_ONLY_FACES) {
-                FILTER_ONLY_FACES.computeIfAbsent(occlusionData,
-                                ignored -> EnumSet.noneOf(Direction.class))
-                        .add(oppositeFace.getOpposite());
-            }
+            int mask = 1 << oppositeFace.getOpposite().get3DDataValue();
+            FILTER_ONLY_FACES.merge(occlusionData, mask, (existing, added) -> existing | added);
         }
         return hidden;
     }
 
     @WrapOperation(
+            require = 0,
             method = "getQuads(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/util/RandomSource;Lnet/neoforged/neoforge/client/model/data/ModelData;Lnet/minecraft/client/renderer/RenderType;)Ljava/util/List;",
             at = @At(
                     value = "INVOKE",
@@ -75,11 +76,11 @@ public abstract class CopycatSonarGlassOcclusionMixin {
             CopycatModelNeoForge.OcclusionData occlusionData,
             Direction face,
             Operation<Boolean> original,
-            @Local(name = "material") BlockState material,
-            @Local(name = "croppedQuad")
-            CopycatRenderContextNeoForge.CopycatBakedQuad croppedQuad) {
+            // The first BlockState is the Copycat itself, the next is its material.
+            @Local(ordinal = 1) BlockState material,
+            @Local CopycatRenderContextNeoForge.CopycatBakedQuad croppedQuad) {
         boolean occluded = original.call(occlusionData, face);
-        if (!occluded || !SonarGlass.isGlass(material)
+        if (!occluded || material == null || !SonarGlass.isGlass(material)
                 || !isFilterOnlyFace(occlusionData, face)) return occluded;
 
         /*
@@ -92,13 +93,12 @@ public abstract class CopycatSonarGlassOcclusionMixin {
                 quad.getSprite().contents().name());
     }
 
+    @Unique
     private static boolean isFilterOnlyFace(
             CopycatModelNeoForge.OcclusionData occlusionData,
             Direction face) {
         if (face == null) return false;
-        synchronized (FILTER_ONLY_FACES) {
-            EnumSet<Direction> faces = FILTER_ONLY_FACES.get(occlusionData);
-            return faces != null && faces.contains(face);
-        }
+        Integer mask = FILTER_ONLY_FACES.get(occlusionData);
+        return mask != null && (mask & (1 << face.get3DDataValue())) != 0;
     }
 }

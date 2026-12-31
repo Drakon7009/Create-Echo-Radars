@@ -7,15 +7,16 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displayRange,
                                    int horizontalSector, int verticalSector, int horizontalBeams,
                                    SonarType sonarType, float scanAngle, float scanAngularSpeed,
                                    long scanAngleTick,
-                                   boolean autoHeight, boolean mirrorDisplay,
+                                   boolean autoHeight, boolean mirrorDisplay, boolean dry,
                                    Vec3 origin, Vec3 forward, Vec3 right, Vec3 up) {
     public SonarMonitorSnapshot {
-        frames = List.copyOf(frames);
+        frames = dry ? List.of() : List.copyOf(frames);
         range = Math.max(1, range);
         displayRange = Math.max(1, Math.min(range, displayRange));
         horizontalSector = Math.max(1, horizontalSector);
@@ -25,6 +26,16 @@ public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displ
         forward = forward.normalize();
         right = right.normalize();
         up = up.normalize();
+    }
+
+    public SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displayRange,
+                                int horizontalSector, int verticalSector, int horizontalBeams,
+                                SonarType sonarType, float scanAngle, float scanAngularSpeed,
+                                long scanAngleTick, boolean autoHeight, boolean mirrorDisplay,
+                                Vec3 origin, Vec3 forward, Vec3 right, Vec3 up) {
+        this(frames, range, displayRange, horizontalSector, verticalSector, horizontalBeams,
+                sonarType, scanAngle, scanAngularSpeed, scanAngleTick, autoHeight, mirrorDisplay, false,
+                origin, forward, right, up);
     }
 
     public SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displayRange,
@@ -54,6 +65,10 @@ public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displ
     }
 
     public CompoundTag save() {
+        return save(SonarFrame::save);
+    }
+
+    CompoundTag save(Function<SonarFrame, CompoundTag> encodeFrame) {
         CompoundTag tag = new CompoundTag();
         tag.putInt("Range", range);
         tag.putInt("DisplayRange", displayRange);
@@ -66,12 +81,14 @@ public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displ
         tag.putLong("ScanAngleTick", scanAngleTick);
         tag.putBoolean("AutoHeight", autoHeight);
         tag.putBoolean("MirrorDisplay", mirrorDisplay);
+        // Missing on older snapshots. A temporary empty update is not a loss of water.
+        if (dry) tag.putBoolean("Dry", true);
         putVec(tag, "Origin", origin);
         putVec(tag, "Forward", forward);
         putVec(tag, "Right", right);
         putVec(tag, "Up", up);
         ListTag frameTags = new ListTag();
-        for (SonarFrame frame : frames) frameTags.add(frame.save());
+        for (SonarFrame frame : frames) frameTags.add(encodeFrame.apply(frame));
         tag.put("Frames", frameTags);
         return tag;
     }
@@ -90,9 +107,13 @@ public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displ
     }
 
     public static SonarMonitorSnapshot load(CompoundTag tag) {
-        List<SonarFrame> frames = new ArrayList<>();
+        return load(tag, SonarFrame::load);
+    }
+
+    static SonarMonitorSnapshot load(CompoundTag tag, Function<CompoundTag, SonarFrame> decode) {
         ListTag list = tag.getList("Frames", Tag.TAG_COMPOUND);
-        for (int i = 0; i < list.size(); i++) frames.add(SonarFrame.load(list.getCompound(i)));
+        List<SonarFrame> frames = new ArrayList<>(list.size());
+        for (int i = 0; i < list.size(); i++) frames.add(decode.apply(list.getCompound(i)));
         Vec3 forward = getVec(tag, "Forward");
         SonarOrientation fallback = SonarOrientation.flatFromForward(forward);
         Vec3 right = tag.contains("Right", Tag.TAG_COMPOUND) ? getVec(tag, "Right") : fallback.right();
@@ -115,7 +136,8 @@ public record SonarMonitorSnapshot(List<SonarFrame> frames, int range, int displ
         return new SonarMonitorSnapshot(frames, range, displayRange,
                 Math.max(1, tag.getInt("Sector")), Math.max(1, verticalSector),
                 Math.max(1, horizontalBeams), sonarType, tag.getFloat("ScanAngle"),
-                tag.getFloat("ScanAngularSpeed"), tag.getLong("ScanAngleTick"), autoHeight, tag.getBoolean("MirrorDisplay"),
+                tag.getFloat("ScanAngularSpeed"), tag.getLong("ScanAngleTick"), autoHeight,
+                tag.getBoolean("MirrorDisplay"), tag.getBoolean("Dry"),
                 getVec(tag, "Origin"), forward, right, up);
     }
 

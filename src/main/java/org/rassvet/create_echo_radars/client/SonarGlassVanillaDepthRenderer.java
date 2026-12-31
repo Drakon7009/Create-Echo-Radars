@@ -64,7 +64,9 @@ public final class SonarGlassVanillaDepthRenderer {
         uniform("HandMaskEnabled").set(handDepth == null ? 0 : 1);
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
-        RenderSystem.disableDepthTest();
+        // Iris has already composited the scene. Its pre-hand texture replaces the live depth test.
+        if (IrisShaderCompat.isShaderPackInUse()) RenderSystem.disableDepthTest();
+        else RenderSystem.enableDepthTest();
         RenderSystem.depthMask(false);
         RenderSystem.enableCull();
         try {
@@ -100,6 +102,9 @@ public final class SonarGlassVanillaDepthRenderer {
         uniform("MinRenderDistance")
                 .set(ClientConfig.sonarGlassMinimumDistance());
         uniform("GridStyle").set(ClientConfig.sonarGlassGridStyle().shaderId());
+        setVector("GridCore", ClientConfig.sonarGlassColor().core());
+        setVector("GridGlow", ClientConfig.sonarGlassColor().glow());
+        uniform("GridOpacity").set(ClientConfig.sonarGlassOpacity());
         uniform("ScreenSize").set((float) width, (float) height);
         uniform("CycleAge").set(draw.cycleAge());
         uniform("Disconnect").set(draw.disconnect());

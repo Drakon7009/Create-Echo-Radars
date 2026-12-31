@@ -113,12 +113,15 @@ public final class CreateEchoRadars {
         BLOCKS.register(modBus);
         ITEMS.register(modBus);
         BLOCK_ENTITIES.register(modBus);
+        org.rassvet.create_echo_radars.compat.cbcmoreshells.GuidedTorpedoRecipe.register(modBus);
+        modBus.addListener(org.rassvet.create_echo_radars.compat.cbcmoreshells.CbcmsTorpedoBlocks::register);
+        org.rassvet.create_echo_radars.compat.display.SonarDisplaySources.register(modBus);
+        if (net.neoforged.fml.ModList.get().isLoaded("computercraft")) {
+            org.rassvet.create_echo_radars.compat.computercraft.SonarComputerCraft.register(modBus);
+        }
         MENUS.register(modBus);
         ModNetworking.register(modBus);
         org.rassvet.create_echo_radars.compat.SonarDataLinks.register();
-        com.happysg.radar.api.monitor.MonitorWorldHitTestRegistry.register(
-                org.rassvet.create_echo_radars.compat.RadarsApi.SONAR,
-                org.rassvet.create_echo_radars.compat.SonarMonitorHitTest::findContact);
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
                 (com.happysg.radar.api.network.RadarNetworkControllerMovedEvent event) ->
                         org.rassvet.create_echo_radars.content.glass.SonarGlassNetworkManager.get(event.level())

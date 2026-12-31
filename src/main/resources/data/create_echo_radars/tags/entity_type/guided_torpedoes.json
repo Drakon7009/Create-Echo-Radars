@@ -1,0 +1,133 @@
+{
+  "replace": false,
+  "values": [
+    {
+      "id": "cbcmoreshells:airdropped_shrapnel_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:airdropped_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:cannon_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:deepwater_shrapnel_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:early_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:gambler_medium_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:highspeed_long_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:highspeed_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:light_high_speed_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:long_range_shrapnel_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:long_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:medium_range_deepwater_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:medium_range_deepwater_torpedo_typeb",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:medium_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:medium_range_torpedo_typeb",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:primary_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:racked_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reductive_highspeed_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reductive_long_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reductive_medium_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reinforced_long_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reinforced_medium_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reinforced_reductive_medium_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reinforced_reductive_short_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:reinforced_short_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:sharpnel_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:short_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:slow_long_range_torpedo",
+      "required": false
+    },
+    {
+      "id": "cbcmoreshells:ultraspeed_torpedo",
+      "required": false
+    },
+    {
+      "id": "createtorpedotroubles:small_he_torpedo_projectile",
+      "required": false
+    },
+    {
+      "id": "cbc_more_content:sea_bomb",
+      "required": false
+    },
+    {
+      "id": "cbc_more_content:large_sea_bomb",
+      "required": false
+    }
+  ]
+}

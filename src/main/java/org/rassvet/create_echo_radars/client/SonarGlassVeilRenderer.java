@@ -47,7 +47,8 @@ final class SonarGlassVeilRenderer {
                 SonarGlassDepthCapture.sceneTextureId());
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
-        RenderSystem.disableDepthTest();
+        // Occlude the glass aperture with the live scene, including moving Create parts.
+        RenderSystem.enableDepthTest();
         RenderSystem.depthMask(false);
         RenderSystem.enableCull();
         try {
@@ -87,6 +88,9 @@ final class SonarGlassVeilRenderer {
                 .setFloat(ClientConfig.sonarGlassMinimumDistance());
         shader.getUniformSafe("GridStyle")
                 .setInt(ClientConfig.sonarGlassGridStyle().shaderId());
+        setVector(shader, "GridCore", ClientConfig.sonarGlassColor().core());
+        setVector(shader, "GridGlow", ClientConfig.sonarGlassColor().glow());
+        shader.getUniformSafe("GridOpacity").setFloat(ClientConfig.sonarGlassOpacity());
         shader.getUniformSafe("ScreenSize").setVector(width, height);
         shader.getUniformSafe("CycleAge").setFloat(draw.cycleAge());
         shader.getUniformSafe("Disconnect").setFloat(draw.disconnect());

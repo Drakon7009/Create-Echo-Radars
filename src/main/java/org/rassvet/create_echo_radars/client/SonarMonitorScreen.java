@@ -13,15 +13,12 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.phys.Vec3;
-import org.rassvet.create_echo_radars.content.sonar.EchoSounderDepth;
+import org.lwjgl.glfw.GLFW;
+import org.rassvet.create_echo_radars.content.sonar.SonarPlot;
 import org.rassvet.create_echo_radars.content.sonar.SonarDisplayLayout;
-import org.rassvet.create_echo_radars.content.sonar.SonarDisplayProjection;
-import org.rassvet.create_echo_radars.content.sonar.SonarMath;
 import org.rassvet.create_echo_radars.content.sonar.SonarMonitorDimensions;
 import org.rassvet.create_echo_radars.content.sonar.SonarMonitorExtension;
 import org.rassvet.create_echo_radars.content.sonar.SonarMonitorSnapshot;
-import org.rassvet.create_echo_radars.content.sonar.SonarOrientation;
 import org.rassvet.create_echo_radars.content.sonar.SonarType;
 
 public final class SonarMonitorScreen extends Screen {
@@ -32,7 +29,9 @@ public final class SonarMonitorScreen extends Screen {
     private static final int GRID_MARGIN_PIXELS = 21;
     private static final double TRACK_HIT_RADIUS = 12;
 
+    private static final String TEXT = "monitor.create_echo_radars.";
     private final BlockPos controllerPos;
+    private boolean paletteChanged;
     private int uiSize;
     private float uiScale;
     private int left;
@@ -66,6 +65,7 @@ public final class SonarMonitorScreen extends Screen {
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        graphics.fill(0, 0, width, height, 0x8503080c);
         drawPanelBackground(graphics);
         MonitorBlockEntity monitor = getController();
         SonarMonitorSnapshot snapshot = snapshot(monitor);
@@ -78,7 +78,8 @@ public final class SonarMonitorScreen extends Screen {
 
         updateDisplayBounds(monitor);
         SonarDisplayLayout.Area area = displayArea(monitor);
-        String hoveredTrackId = findTrack(monitor, snapshot, mouseX, mouseY);
+        SonarPlot plot = SonarMonitorRenderer.plot(monitor, snapshot, true);
+        String hoveredTrackId = findTrack(monitor, plot, area, mouseX, mouseY);
         var poseStack = graphics.pose();
         poseStack.pushPose();
         poseStack.translate(displayLeft - area.left() * displayScale,
@@ -92,12 +93,101 @@ public final class SonarMonitorScreen extends Screen {
                 gamePartialTick, hoveredTrackId);
         poseStack.popPose();
         graphics.flush();
-        graphics.drawCenteredString(font, Component.translatable("create_radar.monitor.click_hint"),
-                width / 2, top + uiSize + 6, 0xa0a0a0);
         super.render(graphics, mouseX, mouseY, partialTick);
-        if (snapshot.sonarType() == SonarType.ECHO_SOUNDER_A) {
-            renderDepthTooltip(graphics, monitor, snapshot, area, mouseX, mouseY);
+        drawReadout(graphics, monitor, plot, area, mouseX, mouseY);
+    }
+
+    private void drawReadout(GuiGraphics graphics, MonitorBlockEntity monitor, SonarPlot plot, SonarDisplayLayout.Area area,
+                             int mouseX, int mouseY) {
+        SonarMonitorSnapshot snapshot = plot.snapshot();
+        int half = Math.min(width / 2 - 4, Math.max(135, uiSize / 2));
+        int x0 = width / 2 - half;
+        int x1 = width / 2 + half;
+        int accent = snapshot.dry() ? 0xffffb85b : ClientConfig.palette().color(0.86f).argb(255);
+        int y = top - 15;
+        graphics.fill(x0, y, x1, y + 14, 0xf00c151a);
+        graphics.fill(x0, y, x0 + 2, y + 14, accent);
+        Component type = Component.translatable("block.create_echo_radars." + snapshot.sonarType().registryName());
+        var extension = (SonarMonitorExtension) monitor;
+        var sources = extension.createEchoRadars$sources();
+        if (!extension.createEchoRadars$isSyntheticSnapshot() && sources.count() > 1) {
+            type = Component.translatable(TEXT + "sources", sources.index() + 1, sources.count()).append("  ").append(type);
         }
+        Component status = snapshot.dry() ? Component.translatable(TEXT + "dry")
+                : Component.translatable(TEXT + "scale", plot.range());
+        int statusWidth = font.width(status);
+        graphics.drawString(font, font.plainSubstrByWidth(type.getString(), x1 - x0 - statusWidth - 18),
+                x0 + 6, y + 3, 0xffe6eef0, false);
+        graphics.drawString(font, status, x1 - 5 - statusWidth, y + 3, accent, false);
+
+        int footer = top + uiSize + 1;
+        graphics.fill(x0, footer, x1, footer + 14, 0xf00c151a);
+        Component palette = Component.translatable("config.create_echo_radars.palette."
+                + ClientConfig.palette().name().toLowerCase(java.util.Locale.ROOT));
+        Component change = Component.translatable(TEXT + "palette_key", palette);
+        double displayedX = area.left() + (mouseX - displayLeft) / displayScale;
+        double x = plot.sourceX(area, displayedX);
+        double z = area.bottom() + (mouseY - displayTop) / displayScale;
+        var reading = plot.measure(x, z);
+        Component hint;
+        if (snapshot.dry()) {
+            hint = Component.translatable("readout.create_echo_radars.dry");
+        } else if (snapshot.sonarType() == SonarType.ECHO_SOUNDER_A
+                && x >= plot.area().left() && x <= plot.area().right()
+                && z >= plot.area().bottom() && z <= plot.area().top()) {
+            float depth = SonarMonitorRenderer.echoSounderDepthAt(monitor, snapshot, displayedX, z);
+            Component value = Float.isNaN(depth) ? Component.literal("--")
+                    : Component.translatable(TEXT + "scale", Math.round(depth * 10) / 10.0);
+            hint = Component.translatable(TEXT + "depth_cursor", value);
+        } else if (reading == null || !insideDisplay(mouseX, mouseY)) {
+            hint = Component.translatable(TEXT + "select_hint");
+        } else {
+            // Side scan measures distance across a historical row. Bearing would imply a live contact.
+            double metres = Math.round(reading.metres() * 10) / 10.0;
+            int angle = (int) Math.round(reading.bearingDegrees());
+            if (angle == 360) angle = 0;
+            hint = snapshot.sonarType() == SonarType.SIDE_SCAN_D
+                    ? Component.translatable(TEXT + "waterfall_cursor", metres, plot.ageSeconds(x, z))
+                    : Component.translatable(TEXT + "cursor", metres, angle);
+        }
+        int changeWidth = font.width(change);
+        graphics.drawString(font, font.plainSubstrByWidth(hint.getString(), x1 - x0 - changeWidth - 16),
+                x0 + 5, footer + 3, 0xffc7dce0, false);
+        graphics.drawString(font, change, x1 - 5 - changeWidth, footer + 3, accent, false);
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (keyCode == GLFW.GLFW_KEY_LEFT && cycleSource(-1)) return true;
+        if (keyCode == GLFW.GLFW_KEY_RIGHT && cycleSource(1)) return true;
+        if (keyCode != GLFW.GLFW_KEY_P || hasControlDown() || hasAltDown()) {
+            return super.keyPressed(keyCode, scanCode, modifiers);
+        }
+        var values = SonarPalette.values();
+        int delta = hasShiftDown() ? -1 : 1;
+        ClientConfig.setPalette(values[Math.floorMod(ClientConfig.palette().ordinal() + delta, values.length)]);
+        paletteChanged = true;
+        return true;
+    }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+        if (vertical != 0 && cycleSource(vertical > 0 ? -1 : 1)) return true;
+        return super.mouseScrolled(x, y, horizontal, vertical);
+    }
+
+    private boolean cycleSource(int step) {
+        MonitorBlockEntity monitor = getController();
+        if (monitor == null || !monitor.isLinked()) return false;
+        var extension = (SonarMonitorExtension) monitor;
+        return !extension.createEchoRadars$isSyntheticSnapshot() && extension.createEchoRadars$sources().cycle(step);
+    }
+
+    @Override
+    public void removed() {
+        if (paletteChanged && ClientConfig.SPEC.isLoaded()) ClientConfig.SPEC.save();
+        paletteChanged = false;
+        super.removed();
     }
 
     @Override
@@ -107,8 +197,10 @@ public final class SonarMonitorScreen extends Screen {
         }
         MonitorBlockEntity monitor = getController();
         SonarMonitorSnapshot snapshot = snapshot(monitor);
-        if (monitor == null || snapshot == null) return false;
-        String selectedId = findTrack(monitor, snapshot, mouseX, mouseY);
+        if (monitor == null || snapshot == null || snapshot.dry() || !monitor.isLinked()) return false;
+        updateDisplayBounds(monitor);
+        String selectedId = findTrack(monitor, SonarMonitorRenderer.plot(monitor, snapshot, true),
+                displayArea(monitor), mouseX, mouseY);
         monitor.selectedEntity = selectedId;
         MonitorSelectionPacket.send(controllerPos, selectedId);
         return true;
@@ -136,8 +228,8 @@ public final class SonarMonitorScreen extends Screen {
         double guiScale = Minecraft.getInstance().getWindow().getGuiScale();
         if (guiScale <= 0) guiScale = 1;
         uiSize = (int) Math.round(TARGET_UI_PIXELS / guiScale);
-        int maximumSize = Math.min(width, height) - 20;
-        uiSize = Mth.clamp(uiSize, 120, Math.max(120, maximumSize));
+        int maximumSize = Math.max(1, Math.min(width - 8, height - 34));
+        uiSize = Mth.clamp(uiSize, Math.min(120, maximumSize), maximumSize);
         uiScale = uiSize / (float) TARGET_TEXTURE_SIZE;
         left = (width - uiSize) / 2;
         top = (height - uiSize) / 2;
@@ -167,90 +259,20 @@ public final class SonarMonitorScreen extends Screen {
                 && mouseY >= displayTop && mouseY <= displayTop + displayHeight;
     }
 
-    private void renderDepthTooltip(GuiGraphics graphics, MonitorBlockEntity monitor,
-                                    SonarMonitorSnapshot snapshot, SonarDisplayLayout.Area area,
-                                    int mouseX, int mouseY) {
-        double x = area.left() + (mouseX - displayLeft) / displayScale;
-        double z = area.bottom() + (mouseY - displayTop) / displayScale;
-        double sourceX = snapshot.mirrorDisplay() ? area.left() + area.right() - x : x;
-        SonarDisplayLayout.Area map = EchoSounderDepth.mapArea(area);
-        if (sourceX < map.left() || sourceX > map.right() || z < map.bottom() || z > map.top()) return;
-
-        float depth = SonarMonitorRenderer.echoSounderDepthAt(monitor, snapshot, x, z);
-        String value = Float.isNaN(depth) ? "--" : Math.round(depth * 10f) / 10f + "m";
-        graphics.renderTooltip(font,
-                Component.translatable("monitor.create_echo_radars.echo_sounder.depth", value),
-                mouseX, mouseY);
-    }
-
-    private String findTrack(MonitorBlockEntity monitor, SonarMonitorSnapshot snapshot,
+    private String findTrack(MonitorBlockEntity monitor, SonarPlot plot, SonarDisplayLayout.Area area,
                              double mouseX, double mouseY) {
-        if (!insideDisplay(mouseX, mouseY)) return null;
-        SonarDisplayLayout.Area area = displayArea(monitor);
-        SonarDisplayLayout.Area plotArea = snapshot.sonarType()
-                == org.rassvet.create_echo_radars.content.sonar.SonarType.SIDE_SCAN_D
-                ? sideScanPlotArea(area)
-                : snapshot.sonarType() == SonarType.ECHO_SOUNDER_A
-                ? EchoSounderDepth.mapArea(area) : area;
-        int displayRange = snapshot.effectiveDisplayRange();
-        SonarOrientation orientation = snapshot.displayOrientation();
-        Vec3 trackOrigin = snapshot.displayOrigin();
+        if (plot.snapshot().dry() || displayScale <= 0 || !insideDisplay(mouseX, mouseY)) return null;
+        double x = plot.sourceX(area, area.left() + (mouseX - displayLeft) / displayScale);
+        double z = area.bottom() + (mouseY - displayTop) / displayScale;
         String bestId = null;
-        double bestDistance = TRACK_HIT_RADIUS * TRACK_HIT_RADIUS;
+        double radius = TRACK_HIT_RADIUS / displayScale;
+        double bestDistance = radius * radius;
         for (RadarTrack track : monitor.getTracks()) {
-            Vec3 relative = track.position().subtract(trackOrigin);
-            if (relative.length() > snapshot.range()) continue;
-            SonarMath.Projection projection = SonarMath.project(relative, orientation);
-            double normalizedRange = projection.range() / Math.max(1, displayRange);
-            if (snapshot.sonarType()
-                    != org.rassvet.create_echo_radars.content.sonar.SonarType.MECHANICAL_IMAGING_C
-                    && !SonarDisplayLayout.trackInsideDisplayRange(
-                    projection.range(), displayRange)) continue;
-            SonarDisplayProjection.Point point;
-            switch (snapshot.sonarType()) {
-                case FORWARD_LOOKING_F -> {
-                    if (!SonarMath.insideCone(relative, orientation, snapshot.horizontalSector(),
-                            snapshot.verticalSector(), snapshot.range())) continue;
-                    point = SonarDisplayProjection.project(normalizedRange,
-                            Math.toRadians(projection.bearingDegrees()), snapshot.horizontalSector());
-                }
-                case MECHANICAL_IMAGING_C -> {
-                    SonarMath.Projection horizontalProjection = SonarMath.projectHorizontal(relative, orientation);
-                    if (!SonarDisplayLayout.trackInsideDisplayRange(
-                            horizontalProjection.range(), displayRange)) continue;
-                    double horizontalRange = horizontalProjection.range() / Math.max(1, displayRange);
-                    double angle = Math.toRadians(horizontalProjection.bearingDegrees());
-                    point = new SonarDisplayProjection.Point(Math.sin(angle) * horizontalRange * 0.94,
-                            Math.cos(angle) * horizontalRange * 0.94);
-                }
-                case ECHO_SOUNDER_A -> {
-                    if (!SonarMath.insideCone(relative, orientation, snapshot.horizontalSector(),
-                            snapshot.verticalSector(), snapshot.range())) continue;
-                    double elevation = Math.toDegrees(Math.atan2(projection.up(),
-                            Math.hypot(projection.forward(), projection.side())));
-                    point = EchoSounderDepth.angularPoint(projection.bearingDegrees(), elevation,
-                            snapshot.horizontalSector(), snapshot.verticalSector());
-                    if (point == null) continue;
-                }
-                case SIDE_SCAN_D -> {
-                    SideScanDataPosition position = ClientConfig.sideScanDataPosition();
-                    double signedDistance = Math.copySign(normalizedRange * 0.94,
-                            projection.bearingDegrees());
-                    point = switch (position) {
-                        case BOTTOM -> new SonarDisplayProjection.Point(signedDistance, -0.9);
-                        case TOP -> new SonarDisplayProjection.Point(signedDistance, 0.9);
-                        case RIGHT -> new SonarDisplayProjection.Point(0.9, signedDistance);
-                        case LEFT -> new SonarDisplayProjection.Point(-0.9, signedDistance);
-                    };
-                }
-                default -> throw new IllegalStateException();
-            }
-            double sourceX = plotArea.centerX() + point.x() * plotArea.width() * 0.5;
-            double sourceZ = plotArea.centerZ() + point.z() * plotArea.height() * 0.5;
-            if (snapshot.mirrorDisplay()) sourceX = area.left() + area.right() - sourceX;
-            double screenX = displayLeft + (sourceX - area.left()) * displayScale;
-            double screenY = displayTop + (sourceZ - area.bottom()) * displayScale;
-            double distance = Math.pow(screenX - mouseX, 2) + Math.pow(screenY - mouseY, 2);
+            var point = plot.marker(track.position());
+            if (point == null) continue;
+            double dx = point.x() - x;
+            double dz = point.z() - z;
+            double distance = dx * dx + dz * dz;
             if (distance < bestDistance) {
                 bestDistance = distance;
                 bestId = track.id();
@@ -263,11 +285,5 @@ public final class SonarMonitorScreen extends Screen {
         SonarMonitorDimensions dimensions = ((SonarMonitorExtension) monitor)
                 .createEchoRadars$getMonitorDimensions();
         return SonarDisplayLayout.area(dimensions);
-    }
-
-    private static SonarDisplayLayout.Area sideScanPlotArea(SonarDisplayLayout.Area area) {
-        float inset = area.minSize() * 0.115f;
-        return new SonarDisplayLayout.Area(area.left() + inset, area.right() - inset,
-                area.bottom() + inset, area.top() - inset);
     }
 }

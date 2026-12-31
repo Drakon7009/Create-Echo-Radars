@@ -1,8 +1,11 @@
 package org.rassvet.create_echo_radars.content.sonar;
 
 import com.happysg.radar.block.behavior.networks.config.DetectionConfig;
+import org.rassvet.create_echo_radars.compat.SonarSourceSelector;
 
 public interface SonarMonitorExtension {
+    SonarSourceSelector createEchoRadars$sources();
+
     SonarMonitorSnapshot createEchoRadars$getSonarSnapshot();
 
     void createEchoRadars$setSonarSnapshot(SonarMonitorSnapshot snapshot);

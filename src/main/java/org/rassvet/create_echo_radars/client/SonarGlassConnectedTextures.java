@@ -11,16 +11,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.BlockAndTintGetter;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.client.event.ModelEvent;
 import org.rassvet.create_echo_radars.CreateEchoRadars;
 import org.rassvet.create_echo_radars.compat.ct.SlopeFrameConnectivity;
 import org.rassvet.create_echo_radars.content.glass.SonarGlass;
-
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 
 /** Native Create CT for the frame; the translucent filter keeps its own UVs. */
 public final class SonarGlassConnectedTextures {
@@ -71,10 +70,13 @@ public final class SonarGlassConnectedTextures {
         @Override
         public boolean connectsTo(BlockState state, BlockState other, BlockAndTintGetter view,
                                   BlockPos pos, BlockPos otherPos, Direction face) {
-            BlockAndTintGetter physical = unwrapCopycatsView(view);
-            BlockState ownPhysical = physical.getBlockState(pos);
+            boolean wrapped = isCopycatsView(view);
+            BlockState ownPhysical = wrapped ? CopycatFrameView.physical(view, pos) : view.getBlockState(pos);
+            // Copycats handles vertical door seams with its "ct" state. Its door
+            // blocks explicitly disable ordinary CT towards adjacent panes.
+            if (ownPhysical.getBlock() instanceof DoorBlock) return false;
 
-            if (isCopycatsView(view) && SonarGlass.isGlass(state)) {
+            if (wrapped && SonarGlass.isGlass(state)) {
                 SlopeFrameConnectivity.Slope ownSlope = slope(ownPhysical);
                 if (ownSlope != null && SlopeFrameConnectivity.isTriangularEndFace(
                         ownSlope, SlopeFrameConnectivity.Face.valueOf(face.name()))) {
@@ -82,21 +84,25 @@ public final class SonarGlassConnectedTextures {
                 }
                 // The vertical slope filter can hide an adjoining full glass block.
                 if (isVerticalSlope(ownPhysical)) {
-                    BlockState direct = physical.getBlockState(otherPos);
+                    BlockState direct = CopycatFrameView.physical(view, otherPos);
                     if (SonarGlass.isGlass(direct) && sameMaterial(state, direct)) return true;
                 }
                 BlockState visible = view.getBlockState(otherPos);
                 if (SonarGlass.isGlass(visible)) return sameMaterial(state, visible);
                 if (!isCopycat(visible)) return false;
-                BlockState material = SonarGlass.material(physical, otherPos);
-                if (material != null) return sameMaterial(state, material);
-                // Virtual contraptions may only expose an appearance state.
-                return physical.getBlockEntity(otherPos) == null && sameMaterial(state, other);
+                // A scaled view can address two different slots at one physical position.
+                if (view.getBlockEntity(otherPos) == null) return sameMaterial(state, other);
+                return CopycatFrameView.matches(view, otherPos, visible, state);
             }
 
-            if (isCopycat(ownPhysical) || isCopycat(physical.getBlockState(otherPos))) {
-                return sameMaterial(SonarGlass.material(physical, pos),
-                        SonarGlass.material(physical, otherPos));
+            BlockState neighbour = view.getBlockState(otherPos);
+            if (isCopycat(neighbour) && SonarGlass.isGlass(state)) {
+                return ModList.get().isLoaded("copycats")
+                        ? CopycatFrameView.matches(view, otherPos, neighbour, state)
+                        : SonarGlass.hasMaterial(view, otherPos, state);
+            }
+            if (isCopycat(ownPhysical) && SonarGlass.isGlass(neighbour)) {
+                return SonarGlass.hasMaterial(view, pos, neighbour);
             }
             return super.connectsTo(state, other, view, pos, otherPos, face);
         }
@@ -107,7 +113,7 @@ public final class SonarGlassConnectedTextures {
     }
 
     private static boolean isCopycat(BlockState state) {
-        return "copycats".equals(state.getBlock().builtInRegistryHolder().key().location().getNamespace());
+        return SonarGlass.isCopycat(state);
     }
 
     private static boolean isVerticalSlope(BlockState state) {
@@ -136,29 +142,5 @@ public final class SonarGlassConnectedTextures {
 
     private static boolean isCopycatsView(BlockAndTintGetter level) {
         return level.getClass().getName().startsWith("com.copycatsplus.copycats.");
-    }
-
-    private static BlockAndTintGetter unwrapCopycatsView(BlockAndTintGetter level) {
-        BlockAndTintGetter current = level;
-        for (int depth = 0; depth < 3 && isCopycatsView(current); depth++) {
-            Object wrapped = wrapped(current);
-            if (!(wrapped instanceof BlockAndTintGetter next) || next == current) break;
-            current = next;
-        }
-        return current;
-    }
-
-    private static Object wrapped(Object view) {
-        try {
-            Method method = view.getClass().getMethod("getWrapped");
-            return method.invoke(view);
-        } catch (ReflectiveOperationException ignored) {
-            try {
-                Field field = view.getClass().getField("wrapped");
-                return field.get(view);
-            } catch (ReflectiveOperationException ignoredAgain) {
-                return null;
-            }
-        }
     }
 }

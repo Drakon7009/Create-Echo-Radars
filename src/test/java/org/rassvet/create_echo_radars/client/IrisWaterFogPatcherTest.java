@@ -4,6 +4,16 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class IrisWaterFogPatcherTest {
+    @Test
+    void unfamiliarPhotonCallIsLeftIntact() {
+        String header = "#version 330\r\nif (isEyeInWater == 1) {\nmat2x3 analytic_fog = water_fog_simple(";
+        for (String tail : new String[] {"view_distance,", "view_distance) ; anotherCall();"}) {
+            var result = IrisWaterFogPatcher.patch("composite", header + tail);
+            assertFalse(result.patched());
+            assertEquals(header + tail, result.source());
+        }
+    }
+
     private static final String HELPERS = """
             float GetWaterFog(float distance) { return distance; }
             void DoWaterFog(inout vec3 fog) {

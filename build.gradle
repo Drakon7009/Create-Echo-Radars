@@ -36,6 +36,19 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
+// Test structures and fixtures belong to the development GameTest server only.
+sourceSets {
+    gameTest {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.runtimeClasspath
+    }
+}
+
+// Keep test classes and structures out of normal client, server and data runs.
+def gameTestMod = objects.newInstance(net.neoforged.moddevgradle.dsl.ModModel, project.mod_id)
+gameTestMod.sourceSet(sourceSets.main)
+gameTestMod.sourceSet(sourceSets.gameTest)
+
 neoForge {
     // Specify the version of NeoForge to use.
     version = project.neo_version
@@ -70,6 +83,12 @@ neoForge {
         // The gametest system is also enabled by default for other run configs under the /test command.
         gameTestServer {
             type = "gameTestServer"
+            loadedMods.set([gameTestMod])
+            gameDirectory = project.file('build/gameTestServer')
+            systemProperty 'echo.soakSeconds', providers.gradleProperty('sonarSoakSeconds').getOrElse('0')
+            systemProperty 'echo.soakLabel', providers.gradleProperty('sonarSoakLabel').getOrElse('default')
+            systemProperty 'echo.kineticSoakSeconds', providers.gradleProperty('sonarKineticSoakSeconds').getOrElse('0')
+            systemProperty 'echo.sableGameTest', providers.gradleProperty('sonarSableGameTest').getOrElse('false')
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
@@ -121,8 +140,6 @@ dependencies {
         transitive = false
     }
     implementation("net.createmod.ponder:ponder-neoforge:${ponder_version}+mc${minecraft_version}")
-    compileOnly("dev.engine-room.flywheel:flywheel-neoforge-${minecraft_version}:${flywheel_version}")
-    runtimeOnly("dev.engine-room.flywheel:flywheel-neoforge-${minecraft_version}:${flywheel_version}")
     implementation("com.tterrag.registrate:Registrate:${registrate_version}")
 
     implementation("maven.modrinth:create-radars:${create_radar_version}") {
@@ -149,19 +166,40 @@ dependencies {
         transitive = false
     }
 
+    compileOnly("maven.modrinth:jade:${jade_version}") {
+        transitive = false
+    }
+    // CC:Tweaked 1.116.0 for NeoForge 1.21.1. The peripheral registers only when CC is loaded.
+    compileOnly("maven.modrinth:cc-tweaked:${computercraft_version}") {
+        transitive = false
+    }
+
     implementation("maven.modrinth:yacl:${yacl_version}")
 
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
+    // Same fastutil version as Minecraft 1.21.1, also needed by the isolated flood-fill tests.
+    testImplementation("it.unimi.dsi:fastutil:8.5.12")
 }
 
-// Create bundles Registrate; a second dev-runtime module prevents the client from launching.
+// The full Create distribution already embeds Flywheel and Registrate. Only the slim
+// compile classpath needs a separate Registrate dependency.
 configurations.runtimeClasspath {
     exclude group: "com.tterrag.registrate"
+    exclude group: "dev.engine-room.flywheel"
+}
+
+tasks.named("runGameTestServer") {
+    dependsOn tasks.named("gameTestClasses")
 }
 
 tasks.named("test") {
     useJUnitPlatform()
+}
+
+tasks.withType(Jar).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
 }
 
 // Snapshot integration checks need Minecraft classes; ordinary unit tests stay isolated.

@@ -35,6 +35,7 @@ public final class IrisWaterFogPatcher {
             s = s.replace("if (isEyeInWater == 1)", "if (cerEye(isEyeInWater) == 1)");
             int start = s.indexOf("mat2x3 analytic_fog = water_fog_simple(");
             int end = s.indexOf(");", start);
+            if (end < 0 || s.indexOf(';', start) != end + 1) return new Result(original, null);
             String call = s.substring(start, end + 2)
                     .replace("view_distance", "cerWaterDistance(view_distance)")
                     .replace("eye_skylight", "cerSky(eye_skylight)");

@@ -1,6 +1,7 @@
 package org.rassvet.create_echo_radars.client;
 
 import com.happysg.radar.api.physics.RadarPhysics;
+import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.BufferUploader;
@@ -15,17 +16,12 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
-import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import net.minecraft.world.phys.shapes.BooleanOp;
-import net.minecraft.world.phys.shapes.Shapes;
-import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.fml.ModList;
 import org.joml.Matrix4f;
@@ -34,12 +30,12 @@ import org.rassvet.create_echo_radars.content.glass.SonarGlass;
 import org.rassvet.create_echo_radars.content.glass.SonarGlassAnimation;
 import org.rassvet.create_echo_radars.content.glass.SonarGlassBlockEntity;
 import org.rassvet.create_echo_radars.content.glass.SonarGlassNetwork;
-import org.rassvet.create_echo_radars.content.glass.SonarGlassState;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Depth-based sonar-glass rendering.
@@ -67,38 +63,110 @@ public final class SonarGlassOverlay {
     private static boolean sodiumOpaqueCaptureLogged;
     private static boolean sodiumWorldCutoutCaptureLogged;
     private static boolean irisPostRenderLogged;
-    private static net.minecraft.world.level.Level fallbackNotifiedLevel;
     private static String fallbackNotifiedReason;
 
     private SonarGlassOverlay() {
     }
 
     public static void track(SonarGlassBlockEntity blockEntity) {
+        if (!RenderSystem.isOnRenderThread()) {
+            RenderSystem.recordRenderCall(() -> {
+                var level = Minecraft.getInstance().level;
+                if (level != null && level == blockEntity.getLevel() && !blockEntity.isRemoved()
+                        && level.hasChunkAt(blockEntity.getBlockPos())
+                        && level.getBlockEntity(blockEntity.getBlockPos()) == blockEntity) track(blockEntity);
+            });
+            return;
+        }
+        if (blockEntity.isRemoved() || blockEntity.getLevel() == null
+                || blockEntity.getLevel() != Minecraft.getInstance().level) return;
         long key = blockEntity.getBlockPos().asLong();
-        ENDPOINTS.put(key, blockEntity);
+        SonarGlassBlockEntity previous = ENDPOINTS.put(key, blockEntity);
+        if (previous == blockEntity) return;
+        if (previous != null) discardEndpoint(key);
         invalidate();
     }
 
     public static void untrack(SonarGlassBlockEntity blockEntity) {
+        if (!RenderSystem.isOnRenderThread()) {
+            RenderSystem.recordRenderCall(() -> untrack(blockEntity));
+            return;
+        }
         long key = blockEntity.getBlockPos().asLong();
-        ENDPOINTS.remove(key);
+        // A delayed setRemoved from a replaced pane must not drop its successor's mesh.
+        if (!ENDPOINTS.remove(key, blockEntity)) return;
+        discardEndpoint(key);
+        invalidate();
+    }
+
+    private static void discardEndpoint(long key) {
+        PULSES.remove(key);
         MASK_LAYOUTS.remove(key);
         closeDepthAperture(DEPTH_APERTURES.remove(key));
-        invalidate();
+    }
+
+    public static void clearLevel(boolean logout) {
+        RenderSystem.assertOnRenderThread();
+        ENDPOINTS.clear();
+        PULSES.clear();
+        MASK_LAYOUTS.clear();
+        DEPTH_APERTURES.values().forEach(SonarGlassOverlay::closeDepthAperture);
+        DEPTH_APERTURES.clear();
+        geometryGeneration = 0;
+        viewProjection = projectionMatrix = modelViewMatrix = null;
+        cameraPosition = Vec3.ZERO;
+        framePartialTick = 0;
+        sodiumOpaqueDepthCaptured = sodiumWorldCutoutDepthCaptured = false;
+        if (logout) fallbackNotifiedReason = null;
+        IrisNativeWaterFog.clearLevel();
+        SonarGlassDepthCapture.release();
     }
 
     public static void invalidate() {
         geometryGeneration++;
     }
 
+    // Whole chunk packets bypass the block-update mixin. Check only the boundary and occupied chunks
+    // of existing apertures. getChunkNow never generates terrain or requests a missing neighbour.
+    static void recheckChunks(net.minecraft.client.multiplayer.ClientLevel level) {
+        if (MASK_LAYOUTS.isEmpty()) return;
+        GlassChunkCoverage.Lookup chunks = level.getChunkSource()::getChunkNow;
+        MASK_LAYOUTS.entrySet().removeIf(entry -> {
+            if (!entry.getValue().coverage.changed(chunks)) return false;
+            closeDepthAperture(DEPTH_APERTURES.remove(entry.getKey()));
+            return true;
+        });
+    }
+
+    /** Material edits change only the Copycat's model data, often without changing its BlockState. */
+    public static void copycatChanged(net.minecraft.client.multiplayer.ClientLevel world, BlockPos pos) {
+        if (!RenderSystem.isOnRenderThread()) {
+            BlockPos copy = pos.immutable();
+            RenderSystem.recordRenderCall(() -> copycatChanged(world, copy));
+            return;
+        }
+        if (world != Minecraft.getInstance().level || MASK_LAYOUTS.isEmpty()) return;
+        MASK_LAYOUTS.entrySet().removeIf(entry -> {
+            if (!entry.getValue().touches(pos)) return false;
+            closeDepthAperture(DEPTH_APERTURES.remove(entry.getKey()));
+            return true;
+        });
+    }
+
     public static void pulse(BlockPos anchor, long serverTick) {
+        if (Minecraft.getInstance().level == null) return;
         PULSES.put(anchor.asLong(), serverTick);
     }
 
     public static boolean hasActiveDisplay() {
         Minecraft minecraft = Minecraft.getInstance();
-        return minecraft.level != null && minecraft.player != null
-                && !renderableEndpoints(minecraft).isEmpty();
+        if (minecraft.level == null || minecraft.player == null || ENDPOINTS.isEmpty()) return false;
+        Vec3 viewer = minecraft.gameRenderer.getMainCamera().getPosition();
+        double maximumDistance = ClientConfig.sonarGlassActivationDistance();
+        for (SonarGlassBlockEntity endpoint : ENDPOINTS.values()) {
+            if (isRenderable(endpoint, minecraft, viewer, maximumDistance)) return true;
+        }
+        return false;
     }
 
     public static void onRenderLevel(RenderLevelStageEvent event) {
@@ -211,23 +279,23 @@ public final class SonarGlassOverlay {
         }
     }
 
-    private static List<SonarGlassBlockEntity> activeEndpoints(Minecraft minecraft) {
-        return List.copyOf(ENDPOINTS.values()).stream()
-                .filter(endpoint -> !endpoint.isRemoved()
-                        && endpoint.getLevel() == minecraft.level)
-                .toList();
+    private static boolean isRenderable(SonarGlassBlockEntity endpoint, Minecraft minecraft,
+                                        Vec3 viewer, double maximumDistance) {
+        return !endpoint.isRemoved() && endpoint.getLevel() == minecraft.level
+                && !endpoint.currentStates().isEmpty()
+                && isWithinActivationDistance(endpoint, viewer, maximumDistance);
     }
 
     private static List<SonarGlassBlockEntity> renderableEndpoints(
             Minecraft minecraft) {
-        if (minecraft.player == null) return List.of();
+        if (minecraft.player == null || ENDPOINTS.isEmpty()) return List.of();
         Vec3 viewer = minecraft.gameRenderer.getMainCamera().getPosition();
         double maximumDistance = ClientConfig.sonarGlassActivationDistance();
-        return activeEndpoints(minecraft).stream()
-                .filter(endpoint -> !endpoint.currentStates().isEmpty())
-                .filter(endpoint -> isWithinActivationDistance(
-                        endpoint, viewer, maximumDistance))
-                .toList();
+        List<SonarGlassBlockEntity> visible = new ArrayList<>();
+        for (SonarGlassBlockEntity endpoint : ENDPOINTS.values()) {
+            if (isRenderable(endpoint, minecraft, viewer, maximumDistance)) visible.add(endpoint);
+        }
+        return visible;
     }
 
     /**
@@ -243,12 +311,12 @@ public final class SonarGlassOverlay {
         WorldTransform transform = worldTransform(endpoint);
         Vec3 localViewer = transform.toLocal(viewer);
         double maximumDistanceSquared = maximumDistance * maximumDistance;
-        if (layout.masks.isEmpty()) {
+        if (layout.blocks.isEmpty()) {
             return distanceToBlockSquared(localViewer,
                     endpoint.getBlockPos()) <= maximumDistanceSquared;
         }
-        for (LocalMask mask : layout.masks) {
-            if (distanceToBlockSquared(localViewer, mask.pos)
+        for (BlockPos pos : layout.blocks) {
+            if (distanceToBlockSquared(localViewer, pos)
                     <= maximumDistanceSquared) return true;
         }
         return false;
@@ -283,7 +351,7 @@ public final class SonarGlassOverlay {
         List<SonarGlassDepthDraw> draws = new ArrayList<>();
         for (SonarGlassBlockEntity endpoint : endpoints) {
             DepthAperture aperture = depthAperture(endpoint);
-            if (aperture == null || aperture.buffer.isInvalid()) continue;
+            if (aperture == null || !aperture.valid()) continue;
 
             float disconnect = endpoint.disconnectStartTick() < 0 ? 1
                     : SonarGlassAnimation.disconnectAlpha(
@@ -292,25 +360,32 @@ public final class SonarGlassOverlay {
             float age = Mth.clamp(now + partial - endpoint.cycleStartTick(), 0,
                     SonarGlassAnimation.CYCLE_TICKS);
             Matrix4f modelView = depthModelView(worldTransform(endpoint));
-            List<SonarGlassState> currentStates = endpoint.currentStates();
-            List<SonarGlassState> previousStates = endpoint.previousStates();
-            for (int i = 0; i < currentStates.size(); i++) {
-                SonarGlassState previous = i < previousStates.size()
-                        ? previousStates.get(i) : null;
-                draws.add(new SonarGlassDepthDraw(aperture.buffer, modelView,
-                        projectionMatrix, inverseViewProjection, cameraPosition,
-                        currentStates.get(i), previous, age, disconnect));
+            if (aperture.buffer != null) {
+                appendDraws(draws, endpoint, aperture.buffer, modelView, inverseViewProjection, age, disconnect);
+            }
+            for (MovingAperture moving : aperture.moving) {
+                Matrix4f part = moving.mask.transform(endpoint);
+                if (part != null) appendDraws(draws, endpoint, moving.buffer, new Matrix4f(modelView).mul(part),
+                        inverseViewProjection, age, disconnect);
             }
         }
         SonarGlassRenderBackend.renderDepth(draws);
+    }
+
+    private static void appendDraws(List<SonarGlassDepthDraw> draws, SonarGlassBlockEntity endpoint,
+                                    VertexBuffer buffer, Matrix4f modelView, Matrix4f inverseViewProjection,
+                                    float age, float disconnect) {
+        for (var pair : endpoint.renderPairs()) {
+            draws.add(new SonarGlassDepthDraw(buffer, modelView, projectionMatrix, inverseViewProjection,
+                    cameraPosition, pair.current(), pair.previous(), age, disconnect));
+        }
     }
 
     private static void notifyFallbackIfNeeded(Minecraft minecraft, boolean glassActive) {
         if (!glassActive || minecraft.player == null
                 || SonarGlassRenderBackend.isVeilEnabled()) return;
         String reason = SonarGlassRenderBackend.fallbackReason();
-        if (fallbackNotifiedLevel == minecraft.level
-                && reason.equals(fallbackNotifiedReason)) return;
+        if (reason.equals(fallbackNotifiedReason)) return;
 
         Component reasonText = "missing".equals(reason)
                 ? Component.translatable(
@@ -320,7 +395,6 @@ public final class SonarGlassOverlay {
                         reason);
         minecraft.player.displayClientMessage(Component.translatable(
                 "message.create_echo_radars.sonar_glass_fallback", reasonText), false);
-        fallbackNotifiedLevel = minecraft.level;
         fallbackNotifiedReason = reason;
     }
 
@@ -339,89 +413,38 @@ public final class SonarGlassOverlay {
             return new MaskLayout(geometryGeneration, List.of());
         }
         List<LocalMask> result = new ArrayList<>();
+        List<MovingMask> moving = new ArrayList<>();
         SonarGlassNetwork.Component component = SonarGlassNetwork.find(
                 endpoint.getLevel(), endpoint.getBlockPos());
         for (BlockPos pos : component.blocks()) {
             BlockState state = endpoint.getLevel().getBlockState(pos);
-            if (addCopycatSlopeMasks(result, pos, state)) {
-                continue;
-            } else if (!hasIncompleteCopycatShape(
-                    endpoint.getLevel(), pos, state)) {
+            if (KineticGlassGeometry.supports(state)) {
+                for (var part : KineticGlassGeometry.collectParts(endpoint.getLevel(), pos, state)) {
+                    moving.add(new MovingMask(pos, part));
+                }
+            } else if (DoorGlassGeometry.supports(state)) {
+                for (var part : DoorGlassGeometry.collectParts(endpoint.getLevel(), pos, state)) {
+                    moving.add(new MovingMask(pos, part));
+                }
+            } else if (SonarGlass.isCopycat(state)) {
+                for (Vec3[] face : CopycatGlassGeometry.collect(endpoint.getLevel(), pos, state)) {
+                    result.add(new LocalMask(pos, face));
+                }
+            } else if (SonarGlass.isGlass(state)) {
                 result.add(new LocalMask(pos, null));
             }
         }
-        return new MaskLayout(geometryGeneration, List.copyOf(result));
-    }
-
-    /**
-     * Unknown Copycats previously fell back to a full-cube aperture. That
-     * projects the grid through the empty parts of stairs, bytes, slabs, and
-     * other fillable shapes. Keep those blocks in the connected glass network,
-     * but omit their aperture until their exact geometry is supported.
-     */
-    private static boolean hasIncompleteCopycatShape(
-            net.minecraft.world.level.Level level, BlockPos pos,
-            BlockState state) {
-        var id = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        if (!id.getNamespace().equals("copycats")) return false;
-
-        VoxelShape shape = state.getShape(level, pos);
-        return shape.isEmpty() || Shapes.joinIsNotEmpty(
-                Shapes.block(), shape, BooleanOp.ONLY_FIRST);
-    }
-
-    /**
-     * Copycats slopes are wedges, so a cube face would project the sonar image
-     * outside the visible glass. Match the same sloped plane and rotations used
-     * by Copycats' slope model cores.
-     */
-    private static boolean addCopycatSlopeMasks(
-            List<LocalMask> output, BlockPos pos, BlockState state) {
-        var id = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        if (!id.getNamespace().equals("copycats")) return false;
-        String path = id.getPath();
-        if (!path.equals("copycat_slope")
-                && !path.equals("copycat_vertical_slope")) return false;
-
-        Direction facing = state.getOptionalValue(
-                BlockStateProperties.HORIZONTAL_FACING).orElse(Direction.NORTH);
-        int rotation = Math.round(facing.toYRot());
-        Vec3[] corners = {
-                new Vec3(0, 0, 0),
-                new Vec3(1, 0, 0),
-                new Vec3(1, 1, 1),
-                new Vec3(0, 1, 1)
-        };
-        boolean vertical = path.equals("copycat_vertical_slope");
-        boolean flipY = !vertical && state.getOptionalValue(
-                BlockStateProperties.HALF).orElse(Half.BOTTOM) == Half.TOP;
-        for (int i = 0; i < corners.length; i++) {
-            Vec3 point = corners[i];
-            if (flipY) point = new Vec3(point.x, 1 - point.y, point.z);
-            if (vertical) point = new Vec3(1 - point.y, point.x, point.z);
-            corners[i] = rotateCopycatY(point, rotation);
-        }
-        output.add(new LocalMask(pos, corners));
-        return true;
-    }
-
-    private static Vec3 rotateCopycatY(Vec3 point, int rotation) {
-        int normalized = Math.floorMod(rotation, 360);
-        return switch (normalized) {
-            case 90 -> new Vec3(1 - point.z, point.y, point.x);
-            case 180 -> new Vec3(1 - point.x, point.y, 1 - point.z);
-            case 270 -> new Vec3(point.z, point.y, 1 - point.x);
-            default -> point;
-        };
+        return new MaskLayout(geometryGeneration, List.copyOf(result), component.blocks(), List.copyOf(moving),
+                GlassChunkCoverage.capture(component.blocks(), endpoint.getLevel().getChunkSource()::getChunkNow));
     }
 
     private static DepthAperture depthAperture(SonarGlassBlockEntity endpoint) {
         long key = endpoint.getBlockPos().asLong();
         DepthAperture cached = DEPTH_APERTURES.get(key);
         if (cached != null && cached.generation == geometryGeneration
-                && !cached.buffer.isInvalid()) return cached;
+                && cached.valid()) return cached;
 
-        closeDepthAperture(cached);
+        if (cached != null) closeDepthAperture(DEPTH_APERTURES.remove(key));
         if (endpoint.getLevel() == null) return null;
         MaskLayout layout = maskLayout(endpoint);
         Vec3 localBase = Vec3.atLowerCornerOf(endpoint.getBlockPos());
@@ -433,23 +456,53 @@ public final class SonarGlassOverlay {
                 continue;
             }
             for (Direction direction : Direction.values()) {
-                if (SonarGlass.isGlass(endpoint.getLevel(),
-                        mask.pos.relative(direction))) continue;
+                // Only a full pane covers the entire adjoining face. A neighbouring
+                // stair or half pane must not cut a full-block hole in this window.
+                BlockPos neighbour = mask.pos.relative(direction);
+                if (endpoint.getLevel().hasChunkAt(neighbour)
+                        && SonarGlass.isGlass(endpoint.getLevel().getBlockState(neighbour))) continue;
                 addLocalApertureQuad(buffer, localBase, mask.pos,
                         connectedFaceQuad(endpoint.getLevel(), mask.pos,
                                 direction, .07), false);
             }
         }
 
-        MeshData mesh = buffer.build();
+        VertexBuffer fixed = upload(buffer.build());
+        List<MovingAperture> moving = new ArrayList<>();
+        try {
+            for (MovingMask mask : layout.moving) {
+                BufferBuilder part = Tesselator.getInstance().begin(
+                        VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
+                for (Vec3[] face : mask.part.faces()) {
+                    addLocalApertureQuad(part, Vec3.ZERO, BlockPos.ZERO, face, true);
+                }
+                VertexBuffer uploaded = upload(part.build());
+                if (uploaded != null) moving.add(new MovingAperture(mask, uploaded));
+            }
+            // Also cache empty windows. A block or material update invalidates the layout.
+            DepthAperture replacement = new DepthAperture(geometryGeneration, fixed, List.copyOf(moving));
+            DEPTH_APERTURES.put(key, replacement);
+            return replacement;
+        } catch (RuntimeException | Error failure) {
+            if (fixed != null) fixed.close();
+            for (MovingAperture part : moving) part.buffer.close();
+            throw failure;
+        }
+    }
+
+    private static VertexBuffer upload(MeshData mesh) {
         if (mesh == null) return null;
         VertexBuffer vertexBuffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
         vertexBuffer.bind();
-        vertexBuffer.upload(mesh);
-        VertexBuffer.unbind();
-        DepthAperture replacement = new DepthAperture(geometryGeneration, vertexBuffer);
-        DEPTH_APERTURES.put(key, replacement);
-        return replacement;
+        try {
+            vertexBuffer.upload(mesh);
+        } catch (RuntimeException | Error failure) {
+            vertexBuffer.close();
+            throw failure;
+        } finally {
+            VertexBuffer.unbind();
+        }
+        return vertexBuffer;
     }
 
     private static void addLocalApertureQuad(BufferBuilder buffer, Vec3 localBase,
@@ -499,6 +552,18 @@ public final class SonarGlassOverlay {
             }
             addMaskQuad(result, transform, mask.pos,
                     corners[0], corners[1], corners[2], corners[3]);
+        }
+        for (MovingMask moving : layout.moving) {
+            Matrix4f matrix = moving.transform(endpoint);
+            if (matrix == null) continue;
+            for (Vec3[] face : moving.part.faces()) {
+                Vec3[] corners = new Vec3[4];
+                for (int i = 0; i < corners.length; i++) {
+                    var p = matrix.transformPosition(face[i].toVector3f());
+                    corners[i] = transform.apply(transform.localBase.add(p.x, p.y, p.z));
+                }
+                result.add(new MaskQuad(corners));
+            }
         }
         return result;
     }
@@ -618,6 +683,11 @@ public final class SonarGlassOverlay {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.level == null
                 || !SonarGlass.isGlass(minecraft.level, anchor)) return List.of();
+        SonarGlassBlockEntity direct = ENDPOINTS.get(anchor.asLong());
+        if (direct != null) {
+            return isWithinActivationDistance(direct, cameraPosition,
+                    ClientConfig.sonarGlassActivationDistance()) ? maskQuads(direct) : List.of();
+        }
         if (minecraft.level.getBlockEntity(anchor)
                 instanceof SonarGlassBlockEntity blockEntity) {
             return isWithinActivationDistance(blockEntity, cameraPosition,
@@ -626,8 +696,8 @@ public final class SonarGlassOverlay {
         }
         for (BlockPos pos : SonarGlassNetwork.find(
                 minecraft.level, anchor).blocks()) {
-            if (minecraft.level.getBlockEntity(pos)
-                    instanceof SonarGlassBlockEntity blockEntity) {
+            SonarGlassBlockEntity blockEntity = ENDPOINTS.get(pos.asLong());
+            if (blockEntity != null) {
                 return isWithinActivationDistance(blockEntity, cameraPosition,
                         ClientConfig.sonarGlassActivationDistance())
                         ? maskQuads(blockEntity) : List.of();
@@ -697,16 +767,63 @@ public final class SonarGlassOverlay {
     }
 
     private static void closeDepthAperture(DepthAperture aperture) {
-        if (aperture != null) aperture.buffer.close();
+        if (aperture == null) return;
+        if (aperture.buffer != null) aperture.buffer.close();
+        for (MovingAperture part : aperture.moving) part.buffer.close();
     }
 
     private record LocalMask(BlockPos pos, Vec3[] corners) {
     }
 
-    private record MaskLayout(long generation, List<LocalMask> masks) {
+    private record MaskLayout(long generation, List<LocalMask> masks, Set<BlockPos> blocks,
+                              List<MovingMask> moving, GlassChunkCoverage coverage) {
+        private MaskLayout(long generation, List<LocalMask> masks) {
+            this(generation, masks, Set.of(), List.of(), GlassChunkCoverage.EMPTY);
+        }
+
+        boolean touches(BlockPos pos) {
+            if (blocks.contains(pos)) return true;
+            for (Direction side : Direction.values()) {
+                if (blocks.contains(pos.relative(side))) return true;
+            }
+            return false;
+        }
     }
 
-    private record DepthAperture(long generation, VertexBuffer buffer) {
+    /** Keep the mesh in block coordinates and animate only its model matrix. */
+    private record MovingMask(BlockPos pos, KineticGlassGeometry.Mesh part) {
+        Matrix4f transform(SonarGlassBlockEntity endpoint) {
+            var level = endpoint.getLevel();
+            if (level == null || !level.hasChunkAt(pos)) return null;
+            var entity = level.getBlockEntity(pos);
+            var base = endpoint.getBlockPos();
+            if (part instanceof DoorGlassGeometry.Part door) {
+                return door.transform(entity, pos, base, framePartialTick);
+            }
+            if (!(part instanceof KineticGlassGeometry.Part rotor)
+                    || !(entity instanceof KineticBlockEntity kinetic)
+                    || !KineticGlassGeometry.supports(kinetic.getBlockState())) return null;
+            Direction.Axis axis = kinetic.getBlockState().getValue(BlockStateProperties.AXIS);
+            float angle = rotor.angle(kinetic);
+            Matrix4f model = new Matrix4f().translation(pos.getX() - base.getX() + .5f,
+                    pos.getY() - base.getY() + .5f, pos.getZ() - base.getZ() + .5f);
+            switch (axis) {
+                case X -> model.rotateX(angle);
+                case Y -> model.rotateY(angle);
+                case Z -> model.rotateZ(angle);
+            }
+            return model.translate(-.5f, -.5f, -.5f);
+        }
+    }
+
+    private record MovingAperture(MovingMask mask, VertexBuffer buffer) {}
+
+    private record DepthAperture(long generation, VertexBuffer buffer, List<MovingAperture> moving) {
+        boolean valid() {
+            if (buffer != null && buffer.isInvalid()) return false;
+            for (MovingAperture part : moving) if (part.buffer.isInvalid()) return false;
+            return true;
+        }
     }
 
     private record WorldTransform(Vec3 localBase, Vec3 worldBase,

@@ -9,7 +9,6 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL20;
-import org.rassvet.create_echo_radars.CreateEchoRadars;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,10 +28,23 @@ public final class IrisNativeWaterFog {
 
     private IrisNativeWaterFog() {}
 
+    static void clearLevel() {
+        applied = false;
+        bounds = null;
+        camera = Vec3.ZERO;
+        sky = 0;
+        biomeColor = 0;
+        inverse.identity();
+        view.identity();
+        // Iris owns the actual programs. Only our per-program uniform lookup is cached.
+        PROGRAMS.clear();
+    }
+
     public static String patch(String name, String source) {
         IrisWaterFogPatcher.Result result = IrisWaterFogPatcher.patch(name, source);
         if (result.patched() && LOGGED.add(name + ":" + result.family()))
-            CreateEchoRadars.LOGGER.info("Native submarine water fog adapter: {} ({})", name, result.family());
+            com.mojang.logging.LogUtils.getLogger().info("Native submarine water fog adapter: {} ({})",
+                    name, result.family());
         return result.source();
     }
 

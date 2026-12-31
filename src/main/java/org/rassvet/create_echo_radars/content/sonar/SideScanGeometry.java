@@ -18,18 +18,41 @@ public final class SideScanGeometry {
 
     private SideScanGeometry() {}
 
+    /** A negative display bearing uses the rear transducer, a positive one the front. */
+    public enum Emitters {
+        NONE, FRONT, REAR, BOTH;
+
+        public static Emitters submerged(boolean front, boolean rear) {
+            return front ? (rear ? BOTH : FRONT) : (rear ? REAR : NONE);
+        }
+
+        public boolean accepts(double bearing) {
+            return this == BOTH || this == (bearing < 0 ? REAR : FRONT);
+        }
+    }
+
     public static List<SonarAdaptiveTracePlan.Leaf> createLeaves(int horizontalBeams,
                                                                   int verticalBeams) {
+        return createLeaves(horizontalBeams, verticalBeams, Emitters.BOTH);
+    }
+
+    public static List<SonarAdaptiveTracePlan.Leaf> createLeaves(int horizontalBeams,
+                                                                 int verticalBeams, Emitters active) {
+        if (active == Emitters.NONE) return List.of();
         int horizontalSamples = Math.min(MAX_HORIZONTAL_BEAMS, Math.max(1, horizontalBeams));
         List<SonarAdaptiveTracePlan.Leaf> leaves =
-                new ArrayList<>(horizontalSamples * verticalBeams * 2);
+                new ArrayList<>(horizontalSamples * verticalBeams * (active == Emitters.BOTH ? 2 : 1));
         for (int horizontal = 0; horizontal < horizontalSamples; horizontal++) {
             int beam = sampledBeam(horizontal, horizontalSamples, horizontalBeams);
             for (int vertical = 0; vertical < verticalBeams; vertical++) {
-                leaves.add(new SonarAdaptiveTracePlan.Leaf(beam, vertical,
-                        -CENTER_YAW_DEGREES, CENTER_PITCH_DEGREES));
-                leaves.add(new SonarAdaptiveTracePlan.Leaf(beam, vertical,
-                        CENTER_YAW_DEGREES, CENTER_PITCH_DEGREES));
+                if (active.accepts(-CENTER_YAW_DEGREES)) {
+                    leaves.add(new SonarAdaptiveTracePlan.Leaf(beam, vertical,
+                            -CENTER_YAW_DEGREES, CENTER_PITCH_DEGREES));
+                }
+                if (active.accepts(CENTER_YAW_DEGREES)) {
+                    leaves.add(new SonarAdaptiveTracePlan.Leaf(beam, vertical,
+                            CENTER_YAW_DEGREES, CENTER_PITCH_DEGREES));
+                }
             }
         }
         return List.copyOf(leaves);

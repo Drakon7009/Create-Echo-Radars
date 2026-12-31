@@ -19,6 +19,7 @@ public final class SonarGlassBlockEntity extends BlockEntity {
     private static final String SYNC_MARKER = "SonarGlassSync";
     private java.util.List<SonarGlassState> currentStates = java.util.List.of();
     private java.util.List<SonarGlassState> previousStates = java.util.List.of();
+    private java.util.List<SonarGlassState.RenderPair> renderPairs;
     private long cycleStartTick;
     private long disconnectStartTick = -1;
     private BlockPos lastKnownNetworkPos;
@@ -55,8 +56,23 @@ public final class SonarGlassBlockEntity extends BlockEntity {
     }
     public java.util.List<SonarGlassState> currentStates() { return currentStates; }
     public java.util.List<SonarGlassState> previousStates() { return previousStates; }
+    /** Built once per received signal, shared by every aperture and frame. */
+    public java.util.List<SonarGlassState.RenderPair> renderPairs() {
+        if (renderPairs == null) renderPairs = SonarGlassState.renderPairs(currentStates, previousStates);
+        return renderPairs;
+    }
     public long cycleStartTick() { return cycleStartTick; }
     public long disconnectStartTick() { return disconnectStartTick; }
+
+    /** Client-only snapshot for detached Copycat displays. Never mark the host chunk dirty. */
+    public void applyVirtualUpdate(VirtualGlassPayload update) {
+        if (level == null || !level.isClientSide || !worldPosition.equals(update.anchor())) return;
+        currentStates = update.current();
+        previousStates = update.previous();
+        renderPairs = null;
+        cycleStartTick = update.cycleStart();
+        disconnectStartTick = update.disconnectStart();
+    }
 
     public void acceptState(SonarGlassState state, long startTick) {
         acceptStates(java.util.List.of(state), startTick);
@@ -65,8 +81,16 @@ public final class SonarGlassBlockEntity extends BlockEntity {
     public void acceptStates(java.util.List<SonarGlassState> states, long startTick) {
         previousStates = currentStates;
         currentStates = java.util.List.copyOf(states);
+        renderPairs = null;
         cycleStartTick = startTick;
         disconnectStartTick = -1;
+        sync();
+    }
+
+    /** A face entered or left the water within the current sweep. Keep sweep age and history. */
+    void updateEmitters(java.util.List<SonarGlassState> states) {
+        currentStates = java.util.List.copyOf(states);
+        renderPairs = null;
         sync();
     }
 
@@ -81,6 +105,7 @@ public final class SonarGlassBlockEntity extends BlockEntity {
                 && disconnectStartTick < 0) return;
         currentStates = java.util.List.of();
         previousStates = java.util.List.of();
+        renderPairs = null;
         disconnectStartTick = -1;
         sync();
     }
@@ -108,6 +133,7 @@ public final class SonarGlassBlockEntity extends BlockEntity {
         if (!tag.getBoolean(SYNC_MARKER)) return;
         currentStates = loadStates(tag, "CurrentStates", "CurrentState");
         previousStates = loadStates(tag, "PreviousStates", "PreviousState");
+        renderPairs = null;
         cycleStartTick = tag.getLong("CycleStart");
         disconnectStartTick = tag.contains("DisconnectStart") ? tag.getLong("DisconnectStart") : -1;
     }

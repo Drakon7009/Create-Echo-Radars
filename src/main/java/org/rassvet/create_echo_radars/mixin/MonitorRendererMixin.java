@@ -23,13 +23,11 @@ public abstract class MonitorRendererMixin {
     private void createEchoRadars$renderSonar(MonitorBlockEntity monitor, float partialTick,
                                                PoseStack poseStack, MultiBufferSource buffers,
                                                int light, int overlay, CallbackInfo ci) {
-        SonarMonitorSnapshot snapshot =
-                ((SonarMonitorExtension) monitor).createEchoRadars$getSonarSnapshot();
         SonarMonitorExtension extension = (SonarMonitorExtension) monitor;
         // Normal sonar rendering is registered through MonitorRadarRenderRegistry.
         // Only opt-in synthetic performance fixtures need this fallback.
-        if (!extension.createEchoRadars$isSyntheticSnapshot() || snapshot == null || !monitor.isController()
-                || (!monitor.isLinked() && !extension.createEchoRadars$isSyntheticSnapshot())) return;
+        if (!extension.createEchoRadars$isSyntheticSnapshot() || !monitor.isController()) return;
+        SonarMonitorSnapshot snapshot = extension.createEchoRadars$getSonarSnapshot();
         if (RadarConfig.client().disableMonitorRendering.get()) {
             ci.cancel();
             return;

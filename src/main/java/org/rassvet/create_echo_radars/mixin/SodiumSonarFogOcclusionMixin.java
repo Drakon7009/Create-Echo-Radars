@@ -1,13 +1,10 @@
 package org.rassvet.create_echo_radars.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import org.rassvet.create_echo_radars.client.SonarGlassOverlay;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Keeps distant terrain available to the sonar depth pass without changing the
@@ -26,22 +23,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
         remap = false
 )
 public abstract class SodiumSonarFogOcclusionMixin {
-    @Shadow
-    @Final
-    private int renderDistance;
-
-    @Inject(
+    // Let Sodium compute its own uncapped distance. The settings class was
+    // renamed between 0.6 and 0.8. No field on the target class is required.
+    @ModifyExpressionValue(
             method = "getSearchDistance()F",
-            at = @At("HEAD"),
-            cancellable = true,
+            at = {
+                    @At(value = "FIELD", target = "Lnet/caffeinemc/mods/sodium/client/gui/SodiumGameOptions$PerformanceSettings;useFogOcclusion:Z"),
+                    @At(value = "FIELD", target = "Lnet/caffeinemc/mods/sodium/client/gui/SodiumOptions$PerformanceSettings;useFogOcclusion:Z")
+            },
             remap = false,
             require = 0
     )
-    private void createEchoRadars$keepDistantTerrainForSonar(
-            CallbackInfoReturnable<Float> cir
-    ) {
-        if (SonarGlassOverlay.hasActiveDisplay()) {
-            cir.setReturnValue(this.renderDistance * 16.0F);
-        }
+    private boolean createEchoRadars$keepDistantTerrainForSonar(boolean useFogOcclusion) {
+        return useFogOcclusion && !SonarGlassOverlay.hasActiveDisplay();
     }
 }

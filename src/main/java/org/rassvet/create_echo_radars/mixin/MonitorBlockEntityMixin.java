@@ -1,11 +1,10 @@
 package org.rassvet.create_echo_radars.mixin;
 
-import com.happysg.radar.api.monitor.MonitorRadarSnapshot;
 import com.happysg.radar.block.monitor.MonitorBlockEntity;
 import com.happysg.radar.block.behavior.networks.config.DetectionConfig;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
-import org.rassvet.create_echo_radars.compat.RadarsApi;
+import org.rassvet.create_echo_radars.compat.SonarSourceSelector;
 import org.rassvet.create_echo_radars.content.sonar.*;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -19,26 +18,27 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MonitorBlockEntityMixin implements SonarMonitorExtension {
     @Shadow protected DetectionConfig filter;
     @Unique private SonarMonitorSnapshot createEchoRadars$synthetic;
-    @Unique private SonarMonitorSnapshot createEchoRadars$decoded;
-    @Unique private MonitorRadarSnapshot createEchoRadars$source;
+    @Unique private final SonarSourceSelector createEchoRadars$selector = new SonarSourceSelector();
+    @Unique private Object createEchoRadars$lastInfos;
     @Unique private int createEchoRadars$width = 1;
     @Unique private int createEchoRadars$height = 1;
 
     @Override
     public SonarMonitorSnapshot createEchoRadars$getSonarSnapshot() {
         if (createEchoRadars$synthetic != null) return createEchoRadars$synthetic;
+        return createEchoRadars$sources().snapshot();
+    }
+
+    @Override public SonarSourceSelector createEchoRadars$sources() {
         MonitorBlockEntity self = (MonitorBlockEntity) (Object) this;
-        for (MonitorRadarSnapshot radar : self.getRadarSnapshots()) {
-            if (!radar.data().has(RadarsApi.SONAR)) continue;
-            if (createEchoRadars$source == null || createEchoRadars$source.data() != radar.data()) {
-                createEchoRadars$source = radar;
-                createEchoRadars$decoded = RadarsApi.snapshot(radar);
-            }
-            return createEchoRadars$decoded;
+        // Radars 5 replaces this list on every sync. getRadarSnapshots() allocates a new
+        // list and a record per radar, so call it only when the backing data changes.
+        var infos = self.getRadarInfos();
+        if (infos != createEchoRadars$lastInfos) {
+            createEchoRadars$selector.update(self.getRadarSnapshots());
+            createEchoRadars$lastInfos = infos;
         }
-        createEchoRadars$source = null;
-        createEchoRadars$decoded = null;
-        return null;
+        return createEchoRadars$selector;
     }
 
     @Override public void createEchoRadars$setSonarSnapshot(SonarMonitorSnapshot snapshot) {

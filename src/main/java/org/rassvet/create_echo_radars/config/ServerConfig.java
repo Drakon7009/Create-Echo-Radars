@@ -102,15 +102,15 @@ public final class ServerConfig {
                 .defineInRange("compat.cbcMilitarySupplement.torpedoGuidance.maxSeekDegrees",
                         180.0, 1.0, 180.0);
         TORPEDO_GUIDANCE_YAW_DEGREES_PER_TICK = builder.comment(
-                        "Maximum horizontal turn applied to a CBC Military Supplement torpedo each tick.")
+                        "Maximum horizontal turn applied to a supported torpedo each tick.")
                 .defineInRange("compat.cbcMilitarySupplement.torpedoGuidance.yawDegreesPerTick",
                         3.0, 0.0, 45.0);
         TORPEDO_GUIDANCE_PITCH_DEGREES_PER_TICK = builder.comment(
-                        "Maximum depth correction applied to a CBC Military Supplement torpedo each tick.")
+                        "Maximum depth correction applied to a supported torpedo each tick.")
                 .defineInRange("compat.cbcMilitarySupplement.torpedoGuidance.pitchDegreesPerTick",
                         1.0, 0.0, 10.0);
         TORPEDO_GUIDANCE_MAX_PITCH_DEGREES = builder.comment(
-                        "Reference dive or climb angle at one block per tick for guided CBC Military Supplement torpedoes. Slower torpedoes receive a larger angle and faster torpedoes a smaller angle, up to an absolute 45 degree limit.")
+                        "Reference dive or climb angle at one block per tick for supported guided torpedoes. Slower torpedoes receive a larger angle and faster torpedoes a smaller angle, up to an absolute 45 degree limit.")
                 .defineInRange("compat.cbcMilitarySupplement.torpedoGuidance.maxPitchDegrees",
                         10.0, 0.0, 45.0);
         SPEC = builder.build();

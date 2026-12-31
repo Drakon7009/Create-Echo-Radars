@@ -1,5 +1,8 @@
 package org.rassvet.create_echo_radars.content.sonar;
 
+import com.happysg.radar.block.radar.track.RadarTrack;
+import com.happysg.radar.block.radar.track.RadarTrackUtil;
+import com.happysg.radar.compat.vs2.SableUtils;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -20,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 
 public final class SableSonarCompat {
     private static final String SABLE_MOD_ID = "sable";
@@ -43,9 +47,21 @@ public final class SableSonarCompat {
                                    SonarOrientation orientation, int range,
                                    int horizontalSector, int verticalSector,
                                    Collection<RaySegment> rays) {
+        return captureFromBlock(level, BlockPos.containing(ownerSample), origin, orientation,
+                range, horizontalSector, verticalSector, rays);
+    }
+
+    /**
+     * The owner is looked up at the block entity's storage position. Ray inputs
+     * and bounds stay in world space even on a translated or rotated vessel.
+     */
+    public static Snapshot captureFromBlock(Level level, BlockPos sourceBlock, Vec3 origin,
+                                            SonarOrientation orientation, int range,
+                                            int horizontalSector, int verticalSector,
+                                            Collection<RaySegment> rays) {
         if (rays.isEmpty() || !ModList.get().isLoaded(SABLE_MOD_ID)) return Snapshot.EMPTY;
         try {
-            return LoadedSable.captureLoadedSubLevels(level, origin, ownerSample, orientation, range,
+            return LoadedSable.captureLoadedSubLevels(level, origin, sourceBlock, orientation, range,
                     horizontalSector, verticalSector, rays);
         } catch (LinkageError | RuntimeException error) {
             return Snapshot.EMPTY;
@@ -79,10 +95,25 @@ public final class SableSonarCompat {
         return Snapshot.EMPTY;
     }
 
-    public static List<VisibilityTarget> visibilityTargets(Level level, Vec3 sourcePosition) {
+    static List<RadarTrack> scanShipTracks(Level level, BlockPos sourceBlock, AABB bounds,
+                                             BiPredicate<String, Vec3> visible) {
         if (!ModList.get().isLoaded(SABLE_MOD_ID)) return List.of();
         try {
-            return LoadedSable.visibilityTargets(level, sourcePosition);
+            return LoadedSable.scanShipTracks(level, sourceBlock, bounds, visible);
+        } catch (LinkageError | RuntimeException ignored) {
+            // An unavailable optional API must not interrupt normal entity scanning.
+            return List.of();
+        }
+    }
+
+    public static List<VisibilityTarget> visibilityTargets(Level level, Vec3 sourcePosition) {
+        return visibilityTargets(level, BlockPos.containing(sourcePosition));
+    }
+
+    public static List<VisibilityTarget> visibilityTargets(Level level, BlockPos sourceBlock) {
+        if (!ModList.get().isLoaded(SABLE_MOD_ID)) return List.of();
+        try {
+            return LoadedSable.visibilityTargets(level, sourceBlock);
         } catch (LinkageError | RuntimeException ignored) {
             return List.of();
         }
@@ -161,19 +192,24 @@ public final class SableSonarCompat {
                     subLevel.getUniqueId().toString().equals(trackId));
         }
 
-        private static List<VisibilityTarget> visibilityTargets(Level level, Vec3 sourcePosition) {
+        private static dev.ryanhcode.sable.sublevel.SubLevel ownerOf(
+                dev.ryanhcode.sable.api.sublevel.SubLevelContainer container, BlockPos sourceBlock) {
+            // A plot owns a reserved range of storage chunks. Different plots
+            // can occupy the same world coordinates, even with adjacent sonars.
+            var plot = container.getPlot(sourceBlock.getX() >> 4, sourceBlock.getZ() >> 4);
+            return plot == null ? null : plot.getSubLevel();
+        }
+
+        private static List<VisibilityTarget> visibilityTargets(Level level, BlockPos sourceBlock) {
             dev.ryanhcode.sable.api.sublevel.SubLevelContainer container =
                     dev.ryanhcode.sable.api.sublevel.SubLevelContainer.getContainer(level);
             if (container == null || container.getLoadedCount() == 0) return List.of();
 
-            dev.ryanhcode.sable.companion.SubLevelAccess owner =
-                    dev.ryanhcode.sable.companion.SableCompanion.INSTANCE
-                            .getContaining(level, sourcePosition);
-            java.util.UUID ownerId = owner == null ? null : owner.getUniqueId();
+            var owner = ownerOf(container, sourceBlock);
             List<VisibilityTarget> targets = new ArrayList<>();
             for (dev.ryanhcode.sable.sublevel.SubLevel subLevel :
                     List.copyOf(container.getAllSubLevels())) {
-                if (subLevel.isRemoved() || subLevel.getUniqueId().equals(ownerId)) continue;
+                if (subLevel.isRemoved() || subLevel == owner) continue;
                 AABB bounds = subLevel.boundingBox().toMojang();
                 targets.add(new VisibilityTarget(
                         subLevel.getUniqueId().toString(), bounds.getCenter()));
@@ -181,17 +217,32 @@ public final class SableSonarCompat {
             return List.copyOf(targets);
         }
 
-        private static Snapshot captureLoadedSubLevels(Level level, Vec3 origin, Vec3 ownerSample,
+        private static List<RadarTrack> scanShipTracks(Level level, BlockPos sourceBlock, AABB bounds,
+                                                         BiPredicate<String, Vec3> visible) {
+            var container = dev.ryanhcode.sable.api.sublevel.SubLevelContainer.getContainer(level);
+            if (container == null || container.getLoadedCount() == 0) return List.of();
+            var owner = ownerOf(container, sourceBlock);
+            List<RadarTrack> hits = new ArrayList<>();
+            // Use the same candidate query and track factory as Create: Radars. Its
+            // five-tick scanner can skip a rotating beam, so sample at the crossing.
+            for (var ship : SableUtils.getLoadedShips(level, bounds)) {
+                if (ship == owner || ship.isRemoved()) continue;
+                if (visible.test(ship.getUniqueId().toString(), RadarTrackUtil.getPosition(ship))) {
+                    // A fresh object keeps the last measured position fixed between sweeps.
+                    hits.add(RadarTrackUtil.getRadarTrack(ship, level));
+                }
+            }
+            return hits;
+        }
+
+        private static Snapshot captureLoadedSubLevels(Level level, Vec3 origin, BlockPos sourceBlock,
                                                        SonarOrientation orientation,
                                                        int range, int horizontalSector, int verticalSector,
                                                        Collection<RaySegment> rays) {
             dev.ryanhcode.sable.api.sublevel.SubLevelContainer container =
                     dev.ryanhcode.sable.api.sublevel.SubLevelContainer.getContainer(level);
             if (container == null || container.getLoadedCount() == 0) return Snapshot.EMPTY;
-            dev.ryanhcode.sable.companion.SubLevelAccess owner =
-                    dev.ryanhcode.sable.companion.SableCompanion.INSTANCE
-                            .getContaining(level, ownerSample);
-            java.util.UUID ownerId = owner == null ? null : owner.getUniqueId();
+            var owner = ownerOf(container, sourceBlock);
 
             AABB batchBounds = null;
             for (RaySegment ray : rays) {
@@ -206,49 +257,15 @@ public final class SableSonarCompat {
 
             List<SubLevelTrace> snapshots = new ArrayList<>();
             for (dev.ryanhcode.sable.sublevel.SubLevel subLevel : List.copyOf(container.getAllSubLevels())) {
-                if (subLevel.isRemoved() || subLevel.getUniqueId().equals(ownerId)) continue;
+                if (subLevel.isRemoved() || subLevel == owner) continue;
                 AABB globalBounds = subLevel.boundingBox().toMojang();
                 if (!globalBounds.intersects(batchBounds)) continue;
                 if (!SonarTraceSupport.boxMayIntersectCone(globalBounds, origin, orientation,
                         horizontalSector, verticalSector, range)) continue;
-                // A diving vessel can move between the sonar pose and Sable's
-                // containment lookup. Identify its sublevel by the sonar block
-                // itself before allowing its hull into the trace snapshot.
-                if (containsSourceSonar(subLevel, ownerSample)) continue;
-
                 SubLevelSnapshot snapshot = copySubLevel(subLevel, rays);
                 if (!snapshot.sections().isEmpty()) snapshots.add(snapshot);
             }
             return snapshots.isEmpty() ? Snapshot.EMPTY : new Snapshot(List.copyOf(snapshots));
-        }
-
-        private static boolean containsSourceSonar(dev.ryanhcode.sable.sublevel.SubLevel subLevel,
-                                                   Vec3 ownerSample) {
-            dev.ryanhcode.sable.companion.math.Pose3d pose =
-                    new dev.ryanhcode.sable.companion.math.Pose3d(subLevel.logicalPose());
-            BlockPos local = BlockPos.containing(pose.transformPositionInverse(ownerSample));
-            dev.ryanhcode.sable.sublevel.plot.LevelPlot plot = subLevel.getPlot();
-            dev.ryanhcode.sable.companion.math.BoundingBox3ic bounds = plot.getBoundingBox();
-            if (local.getX() < bounds.minX() - 1 || local.getX() > bounds.maxX() + 1
-                    || local.getY() < bounds.minY() - 1 || local.getY() > bounds.maxY() + 1
-                    || local.getZ() < bounds.minZ() - 1 || local.getZ() > bounds.maxZ() + 1) {
-                return false;
-            }
-            for (int x = local.getX() - 1; x <= local.getX() + 1; x++) {
-                for (int y = local.getY() - 1; y <= local.getY() + 1; y++) {
-                    for (int z = local.getZ() - 1; z <= local.getZ() + 1; z++) {
-                        BlockPos position = new BlockPos(x, y, z);
-                        net.minecraft.world.level.ChunkPos chunkPos =
-                                new net.minecraft.world.level.ChunkPos(position);
-                        net.minecraft.world.level.chunk.LevelChunk chunk =
-                                plot.getChunk(plot.toLocal(chunkPos));
-                        if (chunk != null && chunk.getBlockState(position).getBlock() instanceof SonarBlock) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
         }
 
         private static SubLevelSnapshot copySubLevel(dev.ryanhcode.sable.sublevel.SubLevel subLevel,
@@ -381,8 +398,8 @@ public final class SableSonarCompat {
             Vec3 worldHit = pose.transformPosition(localStart.add(localDirection.scale(distance)));
             double worldDistance = worldHit.subtract(origin).dot(direction);
             if (worldDistance < from - EPSILON || worldDistance > to + EPSILON) return true;
-            if (SonarTraceSupport.isOwnEmitterBlock(
-                    block.getBlock() instanceof SonarBlock, worldDistance)) return true;
+            // The owner plot was excluded at capture time. A nearby sonar on
+            // another plot is a real obstacle, even within emitter clearance.
             hit = new Hit(Math.max(from,worldDistance),incidence,block);
             return false;
         }

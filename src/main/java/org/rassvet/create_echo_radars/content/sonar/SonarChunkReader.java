@@ -1,6 +1,9 @@
 package org.rassvet.create_echo_radars.content.sonar;
 
 import com.mojang.serialization.Codec;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntList;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.Util;
@@ -25,15 +28,15 @@ import org.rassvet.create_echo_radars.CreateEchoRadars;
 import org.rassvet.create_echo_radars.config.ServerConfig;
 
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.LongFunction;
 
 public final class SonarChunkReader {
     private static final Codec<PalettedContainerRO<BlockState>> BLOCK_STATES =
@@ -56,50 +59,77 @@ public final class SonarChunkReader {
 
         long key = chunkPos.toLong();
         usedChunks.add(key);
-        CompletableFuture<ChunkSnapshot> future = snapshots.get(key);
-        if (future == null) {
-            CompletableFuture<ChunkSnapshot> created = new CompletableFuture<>();
-            if (snapshots.putIfAbsent(key, created) == null) queued.add(chunkPos);
-            future = snapshots.get(key);
-        }
+        CompletableFuture<ChunkSnapshot> future = requestChunk(key);
         if (!future.isDone()) return Cell.pending();
         ChunkSnapshot snapshot = future.getNow(ChunkSnapshot.UNAVAILABLE);
         BlockState state = snapshot.getBlockState(pos);
         return state == null ? Cell.unknown() : classify(state, pos);
     }
 
-    public Optional<SonarWorldSnapshot> prepareSnapshot(LongSet sections,
-                                                       LongSet usedChunks) {
-        Map<Long, Set<Integer>> sectionsByChunk = new HashMap<>();
+    private CompletableFuture<ChunkSnapshot> requestChunk(long key) {
+        CompletableFuture<ChunkSnapshot> current = snapshots.get(key);
+        if (current != null) return current;
+        CompletableFuture<ChunkSnapshot> created = new CompletableFuture<>();
+        current = snapshots.putIfAbsent(key, created);
+        if (current != null) return current;
+        queued.add(new ChunkPos(key));
+        return created;
+    }
+
+    public Optional<SonarWorldSnapshot> prepareSnapshot(LongSet sections, LongSet usedChunks) {
+        var source = level.getChunkSource();
+        return prepareSnapshot(sections, usedChunks,
+                key -> source.getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key)),
+                this::requestChunk, SonarChunkReader::copyLoadedChunk, ServerConfig.maxConcurrentChunkReads());
+    }
+
+    private static final class Column<T> {
+        final IntArrayList sectionYs = new IntArrayList(2);
+        T loaded;
+    }
+
+    static <T> Optional<SonarWorldSnapshot> prepareSnapshot(
+            LongSet sections, LongSet usedChunks, LongFunction<T> findLoaded,
+            LongFunction<CompletableFuture<ChunkSnapshot>> read,
+            BiFunction<T, IntList, ChunkSnapshot> copyLoaded, int readAhead) {
+        var columns = new Long2ObjectOpenHashMap<Column<T>>();
         for (LongIterator iterator = sections.iterator(); iterator.hasNext();) {
             long section = iterator.nextLong();
             long chunkKey = ChunkPos.asLong(SectionPos.x(section), SectionPos.z(section));
             usedChunks.add(chunkKey);
-            sectionsByChunk.computeIfAbsent(chunkKey, ignored -> new HashSet<>()).add(SectionPos.y(section));
+            // The input set already contains each section in a column only once.
+            columns.computeIfAbsent(chunkKey, ignored -> new Column<>()).sectionYs.add(SectionPos.y(section));
         }
 
-        Map<Long, ChunkSnapshot> ready = new HashMap<>();
-        for (Map.Entry<Long, Set<Integer>> entry : sectionsByChunk.entrySet()) {
-            ChunkPos chunkPos = new ChunkPos(entry.getKey());
-            LevelChunk loaded = level.getChunkSource().getChunkNow(chunkPos.x, chunkPos.z);
-            if (loaded != null) {
-                ready.put(entry.getKey(), copyLoadedChunk(loaded, entry.getValue()));
+        // Check disk reads before copying any live palettes. A pending read
+        // retries next tick, when today's copies would already be stale.
+        var ready = new Long2ObjectOpenHashMap<ChunkSnapshot>(columns.size());
+        int pending = 0;
+        for (var entry : columns.long2ObjectEntrySet()) {
+            long key = entry.getLongKey();
+            Column<T> column = entry.getValue();
+            column.loaded = findLoaded.apply(key);
+            if (column.loaded != null) continue;
+            // Fill the configured read window instead of serializing a large ping
+            // behind the first missing column. tick() enforces the level-wide limit.
+            ChunkSnapshot snapshot = read.apply(key).getNow(null);
+            if (snapshot == null) {
+                if (++pending >= readAhead) return Optional.empty();
                 continue;
             }
-
-            CompletableFuture<ChunkSnapshot> future = snapshots.get(entry.getKey());
-            if (future == null) {
-                CompletableFuture<ChunkSnapshot> created = new CompletableFuture<>();
-                if (snapshots.putIfAbsent(entry.getKey(), created) == null) queued.add(chunkPos);
-                future = snapshots.get(entry.getKey());
-            }
-            if (!future.isDone()) return Optional.empty();
-
-            ChunkSnapshot snapshot = future.getNow(ChunkSnapshot.UNAVAILABLE);
             if (!snapshot.available()) return Optional.empty();
-            ready.put(entry.getKey(), snapshot);
+            ready.put(key, snapshot);
         }
-        return Optional.of(new SonarWorldSnapshot(Map.copyOf(ready)));
+        if (pending != 0) return Optional.empty();
+        // Both passes run on the server thread in this call. Workers only
+        // receive the finished snapshot, never the temporary LevelChunk refs.
+        for (var entry : columns.long2ObjectEntrySet()) {
+            Column<T> column = entry.getValue();
+            if (column.loaded != null) {
+                ready.put(entry.getLongKey(), copyLoaded.apply(column.loaded, column.sectionYs));
+            }
+        }
+        return Optional.of(new SonarWorldSnapshot(ready));
     }
 
     public void tick() {
@@ -150,17 +180,21 @@ public final class SonarChunkReader {
         }
     }
 
-    private ChunkSnapshot copyLoadedChunk(LevelChunk chunk, Set<Integer> requestedSections) {
+    private static ChunkSnapshot copyLoadedChunk(LevelChunk chunk, IntList requestedSections) {
         Map<Integer, SectionSnapshot> copied = new HashMap<>();
-        for (int sectionY : requestedSections) {
+        long waterMask = 0;
+        for (int i = 0; i < requestedSections.size(); i++) {
+            int sectionY = requestedSections.getInt(i);
             int index = chunk.getSectionIndexFromSectionY(sectionY);
             if (index < 0 || index >= chunk.getSections().length) {
                 copied.put(sectionY, SectionSnapshot.air());
                 continue;
             }
-            copied.put(sectionY, SectionSnapshot.copy(chunk.getSections()[index].getStates()));
+            SectionSnapshot section = SectionSnapshot.copy(chunk.getSections()[index].getStates());
+            copied.put(sectionY, section);
+            waterMask |= ChunkSnapshot.waterBit(sectionY, section);
         }
-        return new ChunkSnapshot(Map.copyOf(copied), true);
+        return new ChunkSnapshot(Map.copyOf(copied), true, waterMask);
     }
 
     static Cell classify(BlockState state, BlockPos pos) {
@@ -185,10 +219,59 @@ public final class SonarChunkReader {
     }
 
     public static final class SonarWorldSnapshot {
-        private final Map<Long, ChunkSnapshot> chunks;
+        // Packed X/Z keys hash to X ^ Z in a boxed Long map. Large square
+        // scans produce dense collision clusters (especially near the origin).
+        // Own this copy and never mutate it once published to the workers.
+        private final Long2ObjectOpenHashMap<ChunkSnapshot> chunks;
+
+        private final WaterIndex water;
+        private static final Cell WATER_SOURCE = new Cell(CellType.WATER, Blocks.WATER.defaultBlockState());
 
         SonarWorldSnapshot(Map<Long, ChunkSnapshot> chunks) {
-            this.chunks = chunks;
+            this(new Long2ObjectOpenHashMap<>(chunks));
+        }
+
+        // prepareSnapshot has already built a private map. Transfer it directly
+        // instead of copying every column a second time on the server thread.
+        private SonarWorldSnapshot(Long2ObjectOpenHashMap<ChunkSnapshot> ownedChunks) {
+            this.chunks = ownedChunks;
+            this.water = WaterIndex.create(ownedChunks);
+        }
+
+        // A compact scan can answer the common transparency query with one
+        // array read. Sparse views and heights outside the mask use the exact
+        // snapshot lookup. Non-water cells still go through the normal probe.
+        private record WaterIndex(int minX, int minZ, int width, int depth, long[] masks) {
+            private static final int MAX_COLUMNS = 16_384;
+
+            static WaterIndex create(Long2ObjectOpenHashMap<ChunkSnapshot> chunks) {
+                if (chunks.isEmpty() || chunks.size() > MAX_COLUMNS) return null;
+                int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+                int maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+                for (LongIterator it = chunks.keySet().iterator(); it.hasNext();) {
+                    long key = it.nextLong();
+                    int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+                    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+                }
+                long width = (long) maxX - minX + 1, depth = (long) maxZ - minZ + 1;
+                if (width > MAX_COLUMNS || depth > MAX_COLUMNS
+                        || width * depth > Math.min(MAX_COLUMNS, 4L * chunks.size())) return null;
+                long[] masks = new long[(int) (width * depth)];
+                for (var it = chunks.long2ObjectEntrySet().fastIterator(); it.hasNext();) {
+                    var entry = it.next();
+                    int x = ChunkPos.getX(entry.getLongKey()) - minX;
+                    int z = ChunkPos.getZ(entry.getLongKey()) - minZ;
+                    masks[z * (int) width + x] = entry.getValue().waterMask();
+                }
+                return new WaterIndex(minX, minZ, (int) width, (int) depth, masks);
+            }
+
+            boolean contains(int x, int y, int z) {
+                int i = x - minX, j = z - minZ;
+                return i >= 0 && i < width && j >= 0 && j < depth
+                        && (masks[j * width + i] & (1L << (y - ChunkSnapshot.MASK_MIN_Y))) != 0;
+            }
         }
 
         /** One cursor per worker range; never shared between tracing threads. */
@@ -198,18 +281,27 @@ public final class SonarChunkReader {
 
         public final class Cursor {
             private int sectionX = Integer.MIN_VALUE, sectionY = Integer.MIN_VALUE, sectionZ = Integer.MIN_VALUE;
+            private ChunkSnapshot chunk;
             private SectionSnapshot section;
             private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 
             private void select(int x, int y, int z) {
-                if (x == sectionX && y == sectionY && z == sectionZ) return;
-                sectionX = x; sectionY = y; sectionZ = z;
-                ChunkSnapshot chunk = chunks.get(ChunkPos.asLong(x, z));
+                if (x != sectionX || z != sectionZ) {
+                    chunk = chunks.get(ChunkPos.asLong(x, z));
+                    sectionX = x;
+                    sectionZ = z;
+                } else if (y == sectionY) {
+                    return;
+                }
+                sectionY = y;
                 section = chunk == null || !chunk.available() ? null
                         : chunk.sections().getOrDefault(y, SectionSnapshot.air());
             }
 
             public boolean isWaterSection(int x, int y, int z) {
+                if (water != null && y >= ChunkSnapshot.MASK_MIN_Y && y < ChunkSnapshot.MASK_MIN_Y + Long.SIZE) {
+                    return water.contains(x, y, z);
+                }
                 select(x, y, z);
                 return section != null && section.allWater();
             }
@@ -218,6 +310,9 @@ public final class SonarChunkReader {
                 select(x >> 4, y >> 4, z >> 4);
                 if (section == null) return Cell.unknown();
                 BlockState state = section.get(x & 15, y & 15, z & 15);
+                // Mixed palettes still contain many vanilla source blocks. As for
+                // allWater, validate the fluid tag and never shortcut waterlogged blocks.
+                if (state == WATER_SOURCE.state() && state.getFluidState().is(FluidTags.WATER)) return WATER_SOURCE;
                 pos.set(x, y, z);
                 return classify(state, pos);
             }
@@ -242,8 +337,26 @@ public final class SonarChunkReader {
         }
     }
 
-    record ChunkSnapshot(Map<Integer, SectionSnapshot> sections, boolean available) {
+    record ChunkSnapshot(Map<Integer, SectionSnapshot> sections, boolean available, long waterMask) {
+        // Covers the normal world height in a single word, with an exact
+        // map fallback for custom dimensions beyond this range.
+        private static final int MASK_MIN_Y = -32;
         private static final ChunkSnapshot UNAVAILABLE = new ChunkSnapshot(Map.of(), false);
+
+        ChunkSnapshot(Map<Integer, SectionSnapshot> sections, boolean available) {
+            this(sections, available, available ? waterMask(sections) : 0L);
+        }
+
+        private static long waterMask(Map<Integer, SectionSnapshot> sections) {
+            long mask = 0;
+            for (var entry : sections.entrySet()) mask |= waterBit(entry.getKey(), entry.getValue());
+            return mask;
+        }
+
+        private static long waterBit(int y, SectionSnapshot section) {
+            int bit = y - MASK_MIN_Y;
+            return bit >= 0 && bit < Long.SIZE && section.allWater() ? 1L << bit : 0L;
+        }
 
         BlockState getBlockState(BlockPos pos) {
             return getBlockState(pos.getX(), pos.getY(), pos.getZ());

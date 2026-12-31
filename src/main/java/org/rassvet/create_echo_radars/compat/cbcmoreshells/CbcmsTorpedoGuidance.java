@@ -1,18 +1,26 @@
 package org.rassvet.create_echo_radars.compat.cbcmoreshells;
 
 import com.happysg.radar.block.controller.networkcontroller.NetworkFiltererBlockEntity;
+import com.happysg.radar.item.GuidedFuzeItem;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtUtils;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.phys.Vec3;
 import org.rassvet.create_echo_radars.config.ServerConfig;
 import rbasamoyai.createbigcannons.munitions.AbstractCannonProjectile;
 
-/** Server-side replacement guidance for CBCMS torpedoes carrying Guided Fuze. */
+/** Server-side replacement guidance for supported submerged torpedoes carrying Guided Fuze. */
 public final class CbcmsTorpedoGuidance {
+    public static final TagKey<EntityType<?>> GUIDED_TORPEDOES = TagKey.create(Registries.ENTITY_TYPE,
+            ResourceLocation.fromNamespaceAndPath("create_echo_radars", "guided_torpedoes"));
     private static final String MONITOR_POS_TAG = "monitorPos";
     private static final String INITIAL_YAW_TAG = "createEchoRadarsTorpedoInitialYaw";
     private static final String TARGET_WAS_AHEAD_TAG = "createEchoRadarsTorpedoTargetWasAhead";
@@ -25,26 +33,41 @@ public final class CbcmsTorpedoGuidance {
     private CbcmsTorpedoGuidance() {}
 
     public static boolean isSupportedTorpedo(AbstractCannonProjectile projectile) {
-        return CbcmsTorpedoTypes.isSupported(projectile.getClass());
+        return CbcmsTorpedoTypes.isSupported(projectile.getClass()) || projectile.getType().is(GUIDED_TORPEDOES);
+    }
+
+    public static boolean isBoundFuze(ItemStack stack) {
+        return stack.getItem() instanceof GuidedFuzeItem
+                && NbtUtils.readBlockPos(stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY)
+                .copyTag(), MONITOR_POS_TAG).isPresent();
     }
 
     public static void guide(ItemStack fuze, AbstractCannonProjectile projectile) {
-        if (projectile.level().getFluidState(projectile.blockPosition()).isEmpty()) return;
+        if (!(projectile.level() instanceof ServerLevel level)) return;
+        var pos = projectile.blockPosition();
+        var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || chunk.getFluidState(pos).isEmpty()) return;
+        guideInWater(fuze, projectile);
+    }
+
+    // Warnautics checks immersion against the whole hull before its swimming tick.
+    public static void guideInWater(ItemStack fuze, AbstractCannonProjectile projectile) {
+        if (!(projectile.level() instanceof ServerLevel level) || !projectile.isAlive()) return;
 
         CompoundTag tag = fuze.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
         if (tag.getBoolean(TARGET_PASSED_TAG)) return;
 
         BlockPos monitorPos = NbtUtils.readBlockPos(tag, MONITOR_POS_TAG).orElse(null);
-        if (monitorPos == null
-                || !(projectile.level().getBlockEntity(monitorPos)
-                instanceof NetworkFiltererBlockEntity monitor)
+        var chunk = monitorPos == null ? null : level.getChunkSource().getChunkNow(
+                monitorPos.getX() >> 4, monitorPos.getZ() >> 4);
+        if (chunk == null || !(chunk.getBlockEntity(monitorPos) instanceof NetworkFiltererBlockEntity monitor)
                 || monitor.activeTrackCache == null) {
             forgetTrackingState(fuze, tag);
             return;
         }
 
         Vec3 target = monitor.activeTrackCache.getPosition();
-        if (target == null) {
+        if (target == null || !Double.isFinite(target.lengthSqr())) {
             forgetTrackingState(fuze, tag);
             return;
         }
@@ -159,14 +182,15 @@ public final class CbcmsTorpedoGuidance {
 
     private static boolean wouldExitThroughSurface(AbstractCannonProjectile projectile,
                                                    TorpedoGuidanceMath.Velocity velocity) {
+        if (velocity.y() <= 0 || !(projectile.level() instanceof ServerLevel level)) return false;
         Vec3 position = projectile.position();
         BlockPos projected = BlockPos.containing(position.x + velocity.x(),
                 position.y + velocity.y(), position.z + velocity.z());
         BlockPos projectedLevel = BlockPos.containing(position.x + velocity.x(),
                 position.y, position.z + velocity.z());
-        return TorpedoGuidanceMath.shouldFlattenForSurface(velocity,
-                !projectile.level().getFluidState(projected).isEmpty(),
-                !projectile.level().getFluidState(projectedLevel).isEmpty());
+        var chunk = level.getChunkSource().getChunkNow(projected.getX() >> 4, projected.getZ() >> 4);
+        return chunk != null && TorpedoGuidanceMath.shouldFlattenForSurface(velocity,
+                !chunk.getFluidState(projected).isEmpty(), !chunk.getFluidState(projectedLevel).isEmpty());
     }
 
     private static TorpedoGuidanceMath.Velocity velocity(Vec3 vector) {

@@ -1,5 +1,6 @@
 package org.rassvet.create_echo_radars.content.sonar;
 
+import com.happysg.radar.api.monitor.MonitorRadarData;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
@@ -11,6 +12,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
 import org.rassvet.create_echo_radars.CreateEchoRadars;
 import org.rassvet.create_echo_radars.config.ServerConfig;
@@ -41,7 +43,7 @@ public final class SonarScanManager {
     private final SonarChunkReader chunkReader;
     private final Map<Long, ScanJob> jobs = new HashMap<>();
     private final Map<Long, Long> touches = new HashMap<>();
-    private final Map<Long, CompletableFuture<Optional<OfflineSettings>>> offlineSettings = new HashMap<>();
+    private final Map<Long, OfflineRequest> offlineSettings = new HashMap<>();
 
     private SonarScanManager(ServerLevel level) {
         this.level = level;
@@ -54,13 +56,26 @@ public final class SonarScanManager {
         }
     }
 
+    public static void unload(ServerLevel level) {
+        // A weak key cannot release a level still referenced by its own scan manager.
+        synchronized (INSTANCES) {
+            INSTANCES.remove(level);
+        }
+    }
+
+    public static void stopWorkers() {
+        SonarTraceExecutor.shutdown();
+    }
+
     public void touch(SonarBlockEntity sonar) {
         BlockPos pos = sonar.getBlockPos();
         touches.put(pos.asLong(), level.getGameTime());
-        offlineSettings.remove(pos.asLong());
+        discardOfflineRequest(pos.asLong());
         SonarOrientation orientation = sonar.orientation();
-        SonarOrientation displayOrientation = sonar.displayOrientation();
-        Descriptor descriptor = new Descriptor(pos, sonar.emitterPosition(), sonar.displayOrigin(),
+        boolean mechanical = sonar.getSonarType() == SonarType.MECHANICAL_IMAGING_C;
+        SonarOrientation displayOrientation = mechanical ? sonar.displayOrientation() : orientation;
+        Vec3 origin = sonar.emitterPosition();
+        Descriptor descriptor = new Descriptor(pos, origin, mechanical ? sonar.displayOrigin() : origin,
                 orientation.forward(), orientation.right(), orientation.up(),
                 displayOrientation.forward(), displayOrientation.right(), displayOrientation.up(),
                 sonar.getSonarType(), sonar.getSonarRange(), sonar.getHorizontalSector(),
@@ -83,6 +98,43 @@ public final class SonarScanManager {
         return job.snapshot();
     }
 
+    MonitorRadarData monitorData(BlockPos pos) {
+        ScanJob job = jobs.get(pos.asLong());
+        if (job == null) return MonitorRadarData.empty();
+        if (job.monitorEncoder == null) job.monitorEncoder = new SonarMonitorEncoder();
+        job.lastMonitorRead = level.getGameTime();
+        return job.monitorEncoder.encode(job.snapshot());
+    }
+
+    /** Read the last finished sounding without keeping an inactive sonar subscribed. */
+    public SonarFrame completedSounding(BlockPos pos) {
+        ScanJob job = jobs.get(pos.asLong());
+        if (job == null || job.dry || job.descriptor.type != SonarType.ECHO_SOUNDER_A) return null;
+        SonarFrame frame = job.lastCompletedFrame;
+        return frame != null && frame.complete() ? frame : null;
+    }
+
+    boolean dry(BlockPos pos) {
+        ScanJob job = jobs.get(pos.asLong());
+        return job != null && job.dry;
+    }
+
+    private void discardOfflineRequest(long key) {
+        OfflineRequest request = offlineSettings.remove(key);
+        if (request != null) chunkReader.discard(request.usedChunks);
+    }
+
+    private void removeJob(long key) {
+        ScanJob job = jobs.remove(key);
+        if (job != null) chunkReader.discard(job.usedChunks);
+    }
+
+    static LevelChunk loadedChunk(ServerLevel level, BlockPos pos) {
+        // Sable maps plot coordinates through getChunkNow as well. A normal
+        // level.getBlockEntity(pos) can load a remote sonar's chunk synchronously.
+        return level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
     public void tick() {
         SonarTraceProfiler.tick(level.getServer());
         chunkReader.tick();
@@ -92,34 +144,56 @@ public final class SonarScanManager {
         Iterator<ScanJob> iterator = jobs.values().iterator();
         while (iterator.hasNext()) {
             ScanJob job = iterator.next();
-            long lastTouch = touches.getOrDefault(job.descriptor.pos.asLong(), Long.MIN_VALUE);
-            if (now - lastTouch > 40) {
+            Long lastTouch = touches.get(job.descriptor.pos.asLong());
+            if (lastTouch == null || now - lastTouch > 40) {
                 chunkReader.discard(job.usedChunks);
                 iterator.remove();
                 continue;
             }
             job.tick(now);
         }
-        touches.entrySet().removeIf(entry -> now - entry.getValue() > 40);
+        touches.entrySet().removeIf(entry -> {
+            if (now - entry.getValue() <= 40) return false;
+            discardOfflineRequest(entry.getKey());
+            return true;
+        });
     }
 
     private void resolveTouchedSonars(long now) {
         for (Map.Entry<Long, Long> entry : touches.entrySet()) {
             if (now - entry.getValue() > 40) continue;
+            // Ticking block entities already supplied their full pose this tick. Rebuilding
+            // it here used to repeat the moving-frame transforms and water queries.
+            ScanJob job = jobs.get(entry.getKey());
+            if (job != null && job.descriptor.mechanicalAngleTick == now) continue;
             BlockPos pos = BlockPos.of(entry.getKey());
-            if (level.getBlockEntity(pos) instanceof SonarBlockEntity sonar) {
-                touch(sonar);
+            LevelChunk loaded = loadedChunk(level, pos);
+            if (loaded != null) {
+                if (loaded.getBlockEntity(pos) instanceof SonarBlockEntity sonar) {
+                    // Resolve positional requests without renewing a stale subscription.
+                    long requestedAt = entry.getValue();
+                    touch(sonar);
+                    entry.setValue(requestedAt);
+                } else {
+                    removeJob(entry.getKey());
+                    discardOfflineRequest(entry.getKey());
+                }
                 continue;
             }
-            CompletableFuture<Optional<OfflineSettings>> future = offlineSettings.computeIfAbsent(
-                    entry.getKey(), ignored -> readOfflineSettings(pos));
-            if (!future.isDone()) continue;
-            Optional<OfflineSettings> settings = future.getNow(Optional.empty());
-            if (settings.isEmpty()) continue;
-            SonarChunkReader.Cell cell = chunkReader.probe(pos, new LongOpenHashSet());
-            if (cell.type() == SonarChunkReader.CellType.PENDING
-                    || cell.type() == SonarChunkReader.CellType.UNKNOWN
-                    || cell.state() == null || !(cell.state().getBlock() instanceof SonarBlock sonarBlock)) continue;
+            OfflineRequest request = offlineSettings.computeIfAbsent(entry.getKey(),
+                    ignored -> new OfflineRequest(readOfflineSettings(pos), new LongOpenHashSet()));
+            if (!request.settings.isDone()) continue;
+            Optional<OfflineSettings> settings = request.settings.getNow(Optional.empty());
+            if (settings.isEmpty()) {
+                removeJob(entry.getKey());
+                continue;
+            }
+            SonarChunkReader.Cell cell = chunkReader.probe(pos, request.usedChunks);
+            if (cell.type() == SonarChunkReader.CellType.PENDING) continue;
+            if (cell.state() == null || !(cell.state().getBlock() instanceof SonarBlock sonarBlock)) {
+                removeJob(entry.getKey());
+                continue;
+            }
             Direction facing = cell.state().getValue(SonarBlock.FACING);
             SonarOrientation baseOrientation = new SonarOrientation(
                     Vec3.atLowerCornerOf(facing.getNormal()),
@@ -219,6 +293,7 @@ public final class SonarScanManager {
     private final class ScanJob {
         private Descriptor descriptor;
         private Descriptor scanDescriptor;
+        private ScanGeometry geometry;
         private final LongSet usedChunks = new LongOpenHashSet();
         private final Map<EchoKey, EchoAccumulator> echoes = new HashMap<>();
         private final NearbyBlockTracker detectedHitBlocks = new NearbyBlockTracker();
@@ -229,6 +304,9 @@ public final class SonarScanManager {
         private SonarFrame cachedCurrentFrame;
         private List<SonarFrame> cachedVisibleFrames;
         private SonarMonitorSnapshot cachedSnapshot;
+        private SonarMonitorEncoder monitorEncoder;
+        private long lastMonitorRead;
+        private BatchPlan waitingForChunks;
         private CompletableFuture<SonarTraceExecutor.BatchResult> activeBatch;
         private long activeBatchId;
         private long nextBatchId;
@@ -242,7 +320,9 @@ public final class SonarScanManager {
         private long startedTick;
         private long holdUntil;
         private boolean holding;
+        private boolean dry;
         private Vec3 lastSideScanOrigin;
+        private SideScanGeometry.Emitters sideEmitters = SideScanGeometry.Emitters.NONE;
         private float mechanicalScanCursor = Float.NaN;
         private int mechanicalScanDirection;
         private List<Float> mechanicalSampleAngles = List.of();
@@ -255,7 +335,12 @@ public final class SonarScanManager {
                             ? SIDE_SCAN_AUTO_DISPLAY_RANGE_HISTORY_FRAMES
                             : AUTO_DISPLAY_RANGE_HISTORY_FRAMES,
                     descriptor.range);
-            startScan(level.getGameTime());
+            // A side scan needs the two independent water probes before it can create rays.
+            if (descriptor.running && descriptor.type != SonarType.SIDE_SCAN_D) {
+                startScan(level.getGameTime());
+            } else {
+                holding = true;
+            }
         }
 
         private void updateDescriptor(Descriptor descriptor) {
@@ -266,27 +351,42 @@ public final class SonarScanManager {
         }
 
         private void tick(long now) {
+            // A loaded block may keep scanning after the last monitor disconnects.
+            if (monitorEncoder != null && now - lastMonitorRead > 40) monitorEncoder = null;
             if (descriptor.type == SonarType.MECHANICAL_IMAGING_C
                     && mechanicalCompletedFrames.prune(now)) {
                 invalidateVisibleFrames();
             }
+            var previousEmitters = sideEmitters;
             EmitterState emitterState = emitterState();
             if (emitterState == EmitterState.PENDING) {
+                if (!holding && now - startedTick >= SCAN_TIMEOUT_TICKS) {
+                    abortScan(now);
+                }
                 return;
             }
             if (emitterState == EmitterState.DRY) {
-                clearEchoes();
+                if (!dry) loseWater(now);
                 return;
             }
+            if (sideEmitters != previousEmitters && previousEmitters != SideScanGeometry.Emitters.NONE) {
+                // Do not merge a late batch from a blocked side, even when movement-only
+                // scanning would otherwise wait indefinitely at this position.
+                abortScan(now);
+                lastCompletedFrame = null;
+            }
+            if (dry) {
+                dry = false;
+                invalidateSnapshot();
+            }
             if (!descriptor.running) {
-                holding = true;
-                holdUntil = now;
+                if (!holding) abortScan(now);
                 return;
             }
             if (holding) {
                 if (descriptor.type == SonarType.MECHANICAL_IMAGING_C) {
                     if (now >= holdUntil) startScan(now);
-                    else return;
+                    if (holding) return; // No new mechanical sample angle yet.
                 } else {
                     double sideScanMovement = lastSideScanOrigin == null ? 0
                             : descriptor.origin.distanceTo(lastSideScanOrigin);
@@ -299,11 +399,10 @@ public final class SonarScanManager {
             }
 
             completeActiveBatch();
-            if (activeBatch == null) startBatch();
+            boolean timedOut = now - startedTick >= SCAN_TIMEOUT_TICKS;
+            if (activeBatch == null && !timedOut) startBatch();
             completeActiveBatch();
-            if (activeBatch != null) {
-                return;
-            }
+            if (activeBatch != null && !timedOut) return;
 
             boolean complete = true;
             for (RayState ray : rays) {
@@ -312,7 +411,6 @@ public final class SonarScanManager {
                     break;
                 }
             }
-            boolean timedOut = now - startedTick >= SCAN_TIMEOUT_TICKS;
             if (complete || timedOut) {
                 if (timedOut && !sideScanRefinementCandidates.isEmpty()) {
                     flushSideScanCandidatesAsEchoes();
@@ -324,14 +422,48 @@ public final class SonarScanManager {
                     lastCompletedFrame = completedFrame;
                 }
                 if (completedFrame.complete()) updateDisplayRange(completedFrame);
-                invalidateVisibleFrames();
-                holding = true;
-                holdUntil = descriptor.type == SonarType.MECHANICAL_IMAGING_C
+                // A failed side ping must retry even when the vessel is stationary.
+                if (!complete) lastSideScanOrigin = null;
+                finishScan(descriptor.type == SonarType.MECHANICAL_IMAGING_C
                         ? now : now + (descriptor.type == SonarType.SIDE_SCAN_D
-                        ? ServerConfig.sideScanPingPauseTicks() : ServerConfig.pingPauseTicks());
-                chunkReader.discard(usedChunks);
-                usedChunks.clear();
+                        ? ServerConfig.sideScanPingPauseTicks() : ServerConfig.pingPauseTicks()));
             }
+        }
+
+        private void finishScan(long resumeAt) {
+            // Only immutable frames are needed while paused. A side-scan unit
+            // can wait indefinitely for movement, and a stopped shaft for power.
+            holding = true;
+            holdUntil = resumeAt;
+            activeBatch = null;
+            scanDescriptor = null;
+            geometry = null;
+            waitingForChunks = null;
+            rays = List.of();
+            sideScanRefinementCandidates.clear();
+            mechanicalSampleAngles = List.of();
+            clearEchoes();
+            chunkReader.discard(usedChunks);
+            usedChunks.clear();
+            invalidateReturns();
+        }
+
+        private void abortScan(long now) {
+            // Workers own immutable snapshots. Detaching their result prevents
+            // a late completion from being merged after a restart.
+            finishScan(now);
+            mechanicalScanCursor = Float.NaN;
+            lastSideScanOrigin = null;
+        }
+
+        private void loseWater(long now) {
+            dry = true;
+            monitorEncoder = null;
+            abortScan(now);
+            lastCompletedFrame = null;
+            mechanicalCompletedFrames.clear();
+            displayRange = descriptor.range;
+            autoDisplayRange.reset(displayRange);
         }
 
         private EmitterState emitterState() {
@@ -340,17 +472,14 @@ public final class SonarScanManager {
                         BlockPos.containing(descriptor.origin), usedChunks));
             }
 
-            boolean pending = false;
-            Vec3 emitterAxis = descriptor.forward;
-            for (double forward : new double[]{-SideScanGeometry.EMITTER_FORWARD_OFFSET,
-                    SideScanGeometry.EMITTER_FORWARD_OFFSET}) {
-                Vec3 emitter = descriptor.origin.add(emitterAxis.scale(forward));
-                EmitterState state = emitterState(chunkReader.probe(
-                        BlockPos.containing(emitter), usedChunks));
-                if (state == EmitterState.WATER) return EmitterState.WATER;
-                pending |= state == EmitterState.PENDING;
-            }
-            return pending ? EmitterState.PENDING : EmitterState.DRY;
+            Vec3 offset = descriptor.forward.scale(SideScanGeometry.EMITTER_FORWARD_OFFSET);
+            var front = emitterState(chunkReader.probe(BlockPos.containing(descriptor.origin.add(offset)), usedChunks));
+            var rear = emitterState(chunkReader.probe(BlockPos.containing(descriptor.origin.subtract(offset)), usedChunks));
+            var active = SideScanGeometry.Emitters.submerged(front == EmitterState.WATER, rear == EmitterState.WATER);
+            if (active == SideScanGeometry.Emitters.NONE
+                    && (front == EmitterState.PENDING || rear == EmitterState.PENDING)) return EmitterState.PENDING;
+            sideEmitters = active;
+            return active == SideScanGeometry.Emitters.NONE ? EmitterState.DRY : EmitterState.WATER;
         }
 
         private EmitterState emitterState(SonarChunkReader.Cell cell) {
@@ -368,23 +497,21 @@ public final class SonarScanManager {
                 return;
             }
             scanDescriptor = descriptor;
+            geometry = new ScanGeometry(scanDescriptor);
             epoch++;
             startedTick = now;
             holding = false;
-            if (scanDescriptor.type != SonarType.MECHANICAL_IMAGING_C
-                    && level.getBlockEntity(scanDescriptor.pos) instanceof SonarBlockEntity sonar) {
-                SonarOrientation scanOrientation = new SonarOrientation(
-                        scanDescriptor.forward, scanDescriptor.right, scanDescriptor.up);
-                sonar.scanEntitiesAtScanStart(scanDescriptor.origin, scanOrientation,
-                        scanDescriptor.range, scanDescriptor.sector, scanDescriptor.verticalSector,
-                        scanDescriptor.autoHeight);
+            LevelChunk loaded = scanDescriptor.type == SonarType.MECHANICAL_IMAGING_C
+                    ? null : loadedChunk(level, scanDescriptor.pos);
+            if (loaded != null && loaded.getBlockEntity(scanDescriptor.pos) instanceof SonarBlockEntity sonar) {
+                sonar.scanEntitiesAtScanStart(scanDescriptor.origin, geometry.orientation,
+                        scanDescriptor.range, scanDescriptor.sector, scanDescriptor.verticalSector, sideEmitters);
             }
             if (scanDescriptor.type == SonarType.SIDE_SCAN_D) lastSideScanOrigin = scanDescriptor.origin;
             sideScanRefinementCandidates.clear();
             clearEchoes();
-            usedChunks.clear();
             activeBatch = null;
-            rays = createRays(scanDescriptor, mechanicalSampleAngles);
+            rays = geometry.createRays(mechanicalSampleAngles, sideEmitters);
             invalidateReturns();
         }
 
@@ -407,16 +534,15 @@ public final class SonarScanManager {
             return true;
         }
 
-        private void startBatch() {
+        private BatchPlan planBatch(int blocksPerTick) {
             List<TraceRay> traceRays = new ArrayList<>();
             LongSet sections = new LongOpenHashSet();
-            int blocksPerTick = ServerConfig.blocksPerTick();
-            SonarAdaptiveTracePlan.Settings settings = scanDescriptor.traceSettings();
+            SonarAdaptiveTracePlan.Settings settings = geometry.settings;
             for (int i = 0; i < rays.size(); i++) {
                 RayState ray = rays.get(i);
                 if (ray.finished) continue;
-                Vec3 rayOrigin = ray.origin(scanDescriptor);
-                Vec3 direction = ray.direction(scanDescriptor);
+                Vec3 rayOrigin = ray.origin;
+                Vec3 direction = ray.direction;
                 // Waterfall sonars need one measurement from one boat pose. Advancing
                 // them a few blocks per tick makes a single ping take many seconds.
                 double end = scanDescriptor.type == SonarType.MECHANICAL_IMAGING_C
@@ -429,11 +555,23 @@ public final class SonarScanManager {
                         direction.x, direction.y, direction.z, ray.distance, end));
                 collectSections(rayOrigin, direction, ray.distance, end, sections);
             }
-            if (traceRays.isEmpty()) return;
+            return traceRays.isEmpty() ? null : new BatchPlan(blocksPerTick, traceRays, sections);
+        }
 
-            Optional<SonarChunkReader.SonarWorldSnapshot> snapshot =
-                    chunkReader.prepareSnapshot(sections, usedChunks);
-            if (snapshot.isEmpty()) return;
+        private void startBatch() {
+            // Frozen rays cannot advance while disk reads are pending. Keep only the
+            // segment plan, never the live chunks, palettes or a Sable snapshot.
+            int step = ServerConfig.blocksPerTick();
+            BatchPlan plan = waitingForChunks;
+            if (plan == null || plan.blocksPerTick != step) plan = planBatch(step);
+            if (plan == null) return;
+            var snapshot = chunkReader.prepareSnapshot(plan.sections, usedChunks);
+            if (snapshot.isEmpty()) {
+                waitingForChunks = plan;
+                return;
+            }
+            waitingForChunks = null;
+            List<TraceRay> traceRays = plan.segments;
 
             SableSonarCompat.Snapshot sableSnapshot = SableSonarCompat.emptySnapshot();
             if (SableSonarCompat.hasLoadedSubLevels(level)) {
@@ -444,17 +582,9 @@ public final class SonarScanManager {
                             ray.directionX, ray.directionY, ray.directionZ,
                             ray.startDistance, ray.endDistance));
                 }
-                Vec3 ownerSample = switch (scanDescriptor.type) {
-                    case ECHO_SOUNDER_A -> scanDescriptor.origin.subtract(
-                            scanDescriptor.forward.scale(0.501));
-                    case SIDE_SCAN_D -> scanDescriptor.origin.add(
-                            scanDescriptor.up.scale(1.0 / 32.0));
-                    default -> scanDescriptor.origin;
-                };
-                sableSnapshot = SableSonarCompat.capture(level,
-                        scanDescriptor.origin, ownerSample,
-                        new SonarOrientation(scanDescriptor.forward,
-                                scanDescriptor.right, scanDescriptor.up),
+                sableSnapshot = SableSonarCompat.captureFromBlock(level,
+                        scanDescriptor.pos, scanDescriptor.origin,
+                        geometry.orientation,
                         scanDescriptor.range,
                         scanDescriptor.type == SonarType.SIDE_SCAN_D ? 180 : scanDescriptor.sector,
                         scanDescriptor.type == SonarType.SIDE_SCAN_D ? 180 : scanDescriptor.verticalSector,
@@ -485,18 +615,20 @@ public final class SonarScanManager {
         }
 
         private void mergeBatch(SonarTraceExecutor.BatchResult result) {
-            List<RayState> refinements = null;
+            // Workers only receive TraceRay values. Appending here preserves all submitted
+            // indices and does not expose newly-created children to this batch.
+            int submittedRayCount = rays.size();
             boolean echoesChanged = false;
-            SonarAdaptiveTracePlan.Settings settings = scanDescriptor.traceSettings();
+            SonarAdaptiveTracePlan.Settings settings = geometry.settings;
             for (SonarTraceExecutor.RayResult rayResult : result.rays()) {
-                if (rayResult.rayIndex() < 0 || rayResult.rayIndex() >= rays.size()) continue;
+                if (rayResult.rayIndex() < 0 || rayResult.rayIndex() >= submittedRayCount) continue;
                 RayState ray = rays.get(rayResult.rayIndex());
                 if (ray.finished) continue;
                 ray.distance = rayResult.distance();
                 if (rayResult.hit()) {
                     if (shouldDelaySideScanRefinement(ray)) {
                         sideScanRefinementCandidates.add(new SideScanRefinementCandidate(
-                                ray, rayResult, hitCell(ray, rayResult.distance())));
+                                ray, rayResult, ray.hitCell(rayResult.distance())));
                         ray.finished = true;
                         continue;
                     }
@@ -513,9 +645,8 @@ public final class SonarScanManager {
                             : SonarAdaptiveTracePlan.refinementsForHit(
                             ray.leaf, rayResult.distance(), settings)) : List.of();
                     if (!children.isEmpty()) {
-                        if (refinements == null) refinements = new ArrayList<>(children.size());
                         for (SonarAdaptiveTracePlan.Leaf leaf : children) {
-                            refinements.add(new RayState(leaf, leaf.refinementStartDistance()));
+                            rays.add(geometry.ray(leaf));
                         }
                     } else {
                         addEcho(ray, rayResult, settings);
@@ -529,15 +660,8 @@ public final class SonarScanManager {
                     ray.finished = true;
                 }
             }
-            if (allPrimaryRaysFinished() && !sideScanRefinementCandidates.isEmpty()) {
-                if (refinements == null) refinements = new ArrayList<>();
-                echoesChanged |= resolveSideScanRefinementCandidates(refinements, settings);
-            }
-            if (refinements != null) {
-                List<RayState> next = new ArrayList<>(rays.size() + refinements.size());
-                next.addAll(rays);
-                next.addAll(refinements);
-                rays = next;
+            if (!sideScanRefinementCandidates.isEmpty() && allPrimaryRaysFinished()) {
+                echoesChanged |= resolveSideScanRefinementCandidates(settings);
             }
             if (echoesChanged) invalidateReturns();
             else invalidateProgress();
@@ -556,8 +680,7 @@ public final class SonarScanManager {
             return true;
         }
 
-        private boolean resolveSideScanRefinementCandidates(
-                List<RayState> refinements, SonarAdaptiveTracePlan.Settings settings) {
+        private boolean resolveSideScanRefinementCandidates(SonarAdaptiveTracePlan.Settings settings) {
             List<SideScanHitFilter.Cell> hits = new ArrayList<>(
                     sideScanRefinementCandidates.size());
             for (SideScanRefinementCandidate candidate : sideScanRefinementCandidates) {
@@ -576,7 +699,7 @@ public final class SonarScanManager {
                     echoesChanged = true;
                 } else {
                     for (SonarAdaptiveTracePlan.Leaf leaf : children) {
-                        refinements.add(new RayState(leaf, leaf.refinementStartDistance()));
+                        rays.add(geometry.ray(leaf));
                     }
                 }
             }
@@ -585,7 +708,7 @@ public final class SonarScanManager {
         }
 
         private void flushSideScanCandidatesAsEchoes() {
-            SonarAdaptiveTracePlan.Settings settings = scanDescriptor.traceSettings();
+            SonarAdaptiveTracePlan.Settings settings = geometry.settings;
             for (SideScanRefinementCandidate candidate : sideScanRefinementCandidates) {
                 addEcho(candidate.ray(), candidate.result(), settings);
             }
@@ -593,17 +716,8 @@ public final class SonarScanManager {
             invalidateReturns();
         }
 
-        private SideScanHitFilter.Cell hitCell(RayState ray, double distance) {
-            Vec3 hit = ray.origin(scanDescriptor).add(
-                    ray.direction(scanDescriptor).scale(distance + 1.0e-4));
-            int x = (int) Math.floor(hit.x);
-            int y = (int) Math.floor(hit.y);
-            int z = (int) Math.floor(hit.z);
-            return new SideScanHitFilter.Cell(x, y, z);
-        }
-
         private boolean hasNearbyDetectedHit(RayState ray, double distance) {
-            SideScanHitFilter.Cell hit = hitCell(ray, distance);
+            SideScanHitFilter.Cell hit = ray.hitCell(distance);
             return detectedHitBlocks.hasNearbyAndRecord(hit.x(), hit.y(), hit.z());
         }
 
@@ -640,7 +754,7 @@ public final class SonarScanManager {
                 cachedSnapshot = new SonarMonitorSnapshot(visibleFrames(), descriptor.range, displayRange,
                         descriptor.sector, descriptor.verticalSector, descriptor.horizontalBeams,
                         descriptor.type, descriptor.mechanicalAngle, descriptor.mechanicalAngularSpeed,
-                        descriptor.mechanicalAngleTick, descriptor.autoHeight, descriptor.mirrorDisplay,
+                        descriptor.mechanicalAngleTick, descriptor.autoHeight, descriptor.mirrorDisplay, dry,
                         descriptor.displayOrigin, descriptor.displayForward,
                         descriptor.displayRight, descriptor.displayUp);
             }
@@ -734,6 +848,7 @@ public final class SonarScanManager {
 
         private void invalidateSnapshot() {
             cachedSnapshot = null;
+            if (monitorEncoder != null) monitorEncoder.invalidate();
         }
 
         private void invalidateProgress() {
@@ -742,29 +857,80 @@ public final class SonarScanManager {
         }
     }
 
-    private static List<RayState> createRays(Descriptor descriptor, List<Float> mechanicalSampleAngles) {
-        if (descriptor.type == SonarType.MECHANICAL_IMAGING_C) {
-            List<SonarAdaptiveTracePlan.Leaf> leaves = MechanicalScanPlan.createLeaves(
-                    mechanicalSampleAngles, descriptor.mechanicalAngle, descriptor.traceSettings());
-            List<RayState> rays = new ArrayList<>(leaves.size());
-            for (SonarAdaptiveTracePlan.Leaf leaf : leaves) rays.add(new RayState(leaf, 0));
-            return rays;
+    /** Main-thread geometry for one frozen pose, including any later refinements. */
+    static final class ScanGeometry {
+        private final Descriptor descriptor;
+        private final SonarAdaptiveTracePlan.Settings settings;
+        private final SonarOrientation orientation;
+        private final SonarOrientation displayOrientation;
+        private final Emitter front;
+        private final Emitter rear;
+        private Emitter mechanical;
+        private float sampleBearing;
+
+        ScanGeometry(Descriptor descriptor) {
+            this.descriptor = descriptor;
+            settings = descriptor.traceSettings();
+            orientation = new SonarOrientation(descriptor.forward, descriptor.right, descriptor.up);
+            displayOrientation = descriptor.type == SonarType.MECHANICAL_IMAGING_C
+                    ? new SonarOrientation(descriptor.displayForward, descriptor.displayRight, descriptor.displayUp)
+                    : null;
+            boolean sideScan = descriptor.type == SonarType.SIDE_SCAN_D;
+            front = sideScan ? sideEmitter(1) : null;
+            rear = sideScan ? sideEmitter(-1) : null;
         }
-        if (descriptor.type == SonarType.SIDE_SCAN_D) {
-            List<SonarAdaptiveTracePlan.Leaf> leaves = SideScanGeometry.createLeaves(
-                    descriptor.horizontalBeams, descriptor.verticalBeams);
-            List<RayState> rays = new ArrayList<>(leaves.size());
-            for (SonarAdaptiveTracePlan.Leaf leaf : leaves) rays.add(new RayState(leaf, 0));
-            return rays;
+
+        private Emitter sideEmitter(int sign) {
+            Vec3 origin = descriptor.origin.add(descriptor.forward.scale(
+                    sign * SideScanGeometry.EMITTER_FORWARD_OFFSET));
+            SonarOrientation axes = SideScanGeometry.beamOrientation(orientation,
+                    sign * SideScanGeometry.CENTER_YAW_DEGREES, descriptor.tiltAngle);
+            return new Emitter(origin, axes);
         }
-        List<RayState> rays = new ArrayList<>(descriptor.horizontalBeams * descriptor.verticalBeams);
-        for (int beam = 0; beam < descriptor.horizontalBeams; beam++) {
-            for (int vertical = 0; vertical < descriptor.verticalBeams; vertical++) {
-                rays.add(new RayState(new SonarAdaptiveTracePlan.Leaf(beam, vertical,
-                        0, 0), 0));
+
+        List<RayState> createRays(List<Float> mechanicalSampleAngles, SideScanGeometry.Emitters sideEmitters) {
+            if (descriptor.type == SonarType.MECHANICAL_IMAGING_C || descriptor.type == SonarType.SIDE_SCAN_D) {
+                List<SonarAdaptiveTracePlan.Leaf> leaves = descriptor.type == SonarType.MECHANICAL_IMAGING_C
+                        ? MechanicalScanPlan.createLeaves(mechanicalSampleAngles, descriptor.mechanicalAngle, settings)
+                        : SideScanGeometry.createLeaves(descriptor.horizontalBeams, descriptor.verticalBeams, sideEmitters);
+                List<RayState> rays = new ArrayList<>(leaves.size());
+                for (SonarAdaptiveTracePlan.Leaf leaf : leaves) rays.add(ray(leaf));
+                return rays;
             }
+            List<RayState> rays = new ArrayList<>(descriptor.horizontalBeams * descriptor.verticalBeams);
+            for (int beam = 0; beam < descriptor.horizontalBeams; beam++) {
+                for (int vertical = 0; vertical < descriptor.verticalBeams; vertical++) {
+                    rays.add(ray(new SonarAdaptiveTracePlan.Leaf(beam, vertical, 0, 0)));
+                }
+            }
+            return rays;
         }
-        return rays;
+
+        RayState ray(SonarAdaptiveTracePlan.Leaf leaf) {
+            double pitch = SonarAdaptiveTracePlan.pitch(leaf, settings);
+            if (descriptor.type == SonarType.MECHANICAL_IMAGING_C) {
+                // createLeaves groups all elevations of a bearing together.
+                float bearing = MechanicalScanPlan.absoluteBearing(leaf, descriptor.mechanicalAngle, settings);
+                if (mechanical == null || Float.compare(sampleBearing, bearing) != 0) {
+                    sampleBearing = bearing;
+                    mechanical = new Emitter(
+                            MechanicalScanPlan.emitterOrigin(descriptor.displayOrigin, displayOrientation, bearing),
+                            MechanicalScanPlan.sampleOrientation(displayOrientation, bearing, descriptor.tiltAngle));
+                }
+                return new RayState(leaf, mechanical.origin, mechanical.axes.direction(0, pitch));
+            }
+            double bearing = SonarAdaptiveTracePlan.bearing(leaf, settings);
+            if (descriptor.type == SonarType.SIDE_SCAN_D) {
+                boolean back = leaf.bearingOffset() < 0;
+                Emitter emitter = back ? rear : front;
+                double center = back ? -SideScanGeometry.CENTER_YAW_DEGREES : SideScanGeometry.CENTER_YAW_DEGREES;
+                return new RayState(leaf, emitter.origin, emitter.axes.direction(
+                        bearing - center, pitch - SideScanGeometry.CENTER_PITCH_DEGREES));
+            }
+            return new RayState(leaf, descriptor.origin, orientation.direction(bearing, pitch));
+        }
+
+        private record Emitter(Vec3 origin, SonarOrientation axes) {}
     }
 
     static void collectSections(Vec3 origin, Vec3 direction, double startDistance, double endDistance,
@@ -795,6 +961,7 @@ public final class SonarScanManager {
                 SonarTraceExecutor.splitRanges(rays.size(), ServerConfig.traceWorkerThreads());
         long batchStartedNanos = System.nanoTime();
         List<CompletableFuture<TimedRange>> futures = new ArrayList<>(ranges.size());
+        var executor = SonarTraceExecutor.get();
         for (SonarTraceExecutor.Range range : ranges) {
             futures.add(CompletableFuture.supplyAsync(
                     () -> {
@@ -803,7 +970,7 @@ public final class SonarScanManager {
                                 traceRange(rays, snapshot, sableSnapshot, range);
                         return new TimedRange(results, System.nanoTime() - startedNanos,
                                 range.endExclusive() - range.startInclusive());
-                    }, SonarTraceExecutor.get()));
+                    }, executor));
         }
         CompletableFuture<?>[] futureArray = futures.toArray(CompletableFuture[]::new);
         CompletableFuture<Void> all = CompletableFuture.allOf(futureArray);
@@ -928,15 +1095,15 @@ public final class SonarScanManager {
         return Math.max(min, Math.min(max, value));
     }
 
-        private record Descriptor(BlockPos pos, Vec3 origin, Vec3 displayOrigin,
-                               Vec3 forward, Vec3 right, Vec3 up,
-                               Vec3 displayForward, Vec3 displayRight, Vec3 displayUp,
-                               SonarType type, int range, int sector, int verticalSector,
-                               int tiltAngle, float mechanicalAngle, float mechanicalAngularSpeed,
-                              long mechanicalAngleTick, boolean running,
-                              int horizontalBeams, int verticalBeams,
-                              int additionalRays, boolean refineOnlyUndetectedNeighbors,
-                              int hitRefinementBacktrackBlocks, boolean autoHeight, boolean mirrorDisplay) {
+    record Descriptor(BlockPos pos, Vec3 origin, Vec3 displayOrigin,
+                      Vec3 forward, Vec3 right, Vec3 up,
+                      Vec3 displayForward, Vec3 displayRight, Vec3 displayUp,
+                      SonarType type, int range, int sector, int verticalSector,
+                      int tiltAngle, float mechanicalAngle, float mechanicalAngularSpeed,
+                      long mechanicalAngleTick, boolean running,
+                      int horizontalBeams, int verticalBeams,
+                      int additionalRays, boolean refineOnlyUndetectedNeighbors,
+                      int hitRefinementBacktrackBlocks, boolean autoHeight, boolean mirrorDisplay) {
         boolean sameScanSettings(Descriptor other) {
             return pos.equals(other.pos) && type == other.type && range == other.range
                     && sector == other.sector && verticalSector == other.verticalSector
@@ -959,6 +1126,10 @@ public final class SonarScanManager {
     private record OfflineSettings(int range, int sector, int verticalSector, int tiltAngle,
                                     float mechanicalAngle, boolean autoHeight, boolean mirrorDisplay) {}
 
+    private record OfflineRequest(CompletableFuture<Optional<OfflineSettings>> settings, LongSet usedChunks) {}
+
+    private record BatchPlan(int blocksPerTick, List<TraceRay> segments, LongSet sections) {}
+
     private record TraceRay(int rayIndex, double originX, double originY, double originZ,
                             double directionX, double directionY, double directionZ,
                             double startDistance, double endDistance) {}
@@ -966,51 +1137,26 @@ public final class SonarScanManager {
     private record SideScanRefinementCandidate(
             RayState ray, SonarTraceExecutor.RayResult result, SideScanHitFilter.Cell cell) {}
 
-    private static final class RayState {
-        private final SonarAdaptiveTracePlan.Leaf leaf;
+    static final class RayState {
+        final SonarAdaptiveTracePlan.Leaf leaf;
+        final Vec3 origin;
+        final Vec3 direction;
         private double distance;
         private boolean finished;
 
-        private RayState(SonarAdaptiveTracePlan.Leaf leaf, double distance) {
+        private RayState(SonarAdaptiveTracePlan.Leaf leaf, Vec3 origin, Vec3 direction) {
             this.leaf = leaf;
-            this.distance = distance;
+            this.origin = origin;
+            this.direction = direction;
+            this.distance = leaf.refinementStartDistance();
         }
 
-        private Vec3 direction(Descriptor descriptor) {
-            SonarAdaptiveTracePlan.Settings settings = descriptor.traceSettings();
-            double bearing = SonarAdaptiveTracePlan.bearing(leaf, settings);
-            double pitch = SonarAdaptiveTracePlan.pitch(leaf, settings);
-            if (descriptor.type == SonarType.MECHANICAL_IMAGING_C) {
-                SonarOrientation displayOrientation = new SonarOrientation(
-                        descriptor.displayForward, descriptor.displayRight, descriptor.displayUp);
-                float absoluteBearing = MechanicalScanPlan.absoluteBearing(
-                        leaf, descriptor.mechanicalAngle, settings);
-                SonarOrientation sampleOrientation = MechanicalScanPlan.sampleOrientation(
-                        displayOrientation, absoluteBearing, descriptor.tiltAngle);
-                return sampleOrientation.direction(0, pitch);
-            }
-            SonarOrientation orientation = new SonarOrientation(descriptor.forward,
-                    descriptor.right, descriptor.up);
-            if (descriptor.type == SonarType.SIDE_SCAN_D) {
-                return SideScanGeometry.rayDirection(
-                        orientation, settings, leaf, descriptor.tiltAngle);
-            }
-            return orientation.direction(bearing, pitch);
-        }
-
-        private Vec3 origin(Descriptor descriptor) {
-            if (descriptor.type == SonarType.MECHANICAL_IMAGING_C) {
-                SonarAdaptiveTracePlan.Settings settings = descriptor.traceSettings();
-                float absoluteBearing = MechanicalScanPlan.absoluteBearing(
-                        leaf, descriptor.mechanicalAngle, settings);
-                SonarOrientation displayOrientation = new SonarOrientation(
-                        descriptor.displayForward, descriptor.displayRight, descriptor.displayUp);
-                return MechanicalScanPlan.emitterOrigin(
-                        descriptor.displayOrigin, displayOrientation, absoluteBearing);
-            }
-            if (descriptor.type != SonarType.SIDE_SCAN_D) return descriptor.origin;
-            return descriptor.origin.add(descriptor.forward.scale(
-                    SideScanGeometry.emitterForwardOffset(leaf)));
+        SideScanHitFilter.Cell hitCell(double distance) {
+            double t = distance + 1.0e-4;
+            int x = (int) Math.floor(origin.x + direction.x * t);
+            int y = (int) Math.floor(origin.y + direction.y * t);
+            int z = (int) Math.floor(origin.z + direction.z * t);
+            return new SideScanHitFilter.Cell(x, y, z);
         }
     }
 

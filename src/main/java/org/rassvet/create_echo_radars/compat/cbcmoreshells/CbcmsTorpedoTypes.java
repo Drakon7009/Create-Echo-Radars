@@ -1,15 +1,17 @@
 package org.rassvet.create_echo_radars.compat.cbcmoreshells;
 
 /**
- * Identifies CBC Military Supplement torpedoes without linking Echo Radars to
- * CBCMS classes. Keeping the names as strings allows the compatibility code to
- * remain loadable when CBCMS is not installed.
+ * Matches exact projectile hierarchies. Optional mods are never loaded by name.
  */
 public final class CbcmsTorpedoTypes {
     static final String CANNON_TORPEDO_BASE =
             "com.cainiao1053.cbcmoreshells.munitions.big_cannon.AbstractCannonTorpedoProjectile";
     static final String RACKED_TORPEDO_BASE =
             "com.cainiao1053.cbcmoreshells.munitions.racked_projectile.AbstractRackedTorpedoProjectile";
+    static final String TROUBLES_BASE =
+            "com.kototop_cmb.createtorpedotroubles.munition.small.torpedo.small_torpedo_projectile";
+    static final String SEA_BOMB =
+            "com.cbc_more_content.munitions.SeaBombProjectile";
     private static final ClassValue<Boolean> SUPPORTED = new ClassValue<>() {
         @Override
         protected Boolean computeValue(Class<?> projectileClass) {
@@ -34,6 +36,7 @@ public final class CbcmsTorpedoTypes {
     }
 
     private static boolean isTorpedoBase(String className) {
-        return CANNON_TORPEDO_BASE.equals(className) || RACKED_TORPEDO_BASE.equals(className);
+        return CANNON_TORPEDO_BASE.equals(className) || RACKED_TORPEDO_BASE.equals(className)
+                || TROUBLES_BASE.equals(className) || SEA_BOMB.equals(className);
     }
 }

@@ -10,6 +10,8 @@ public final class ClientConfig {
     private static final ModConfigSpec.DoubleValue SONAR_GLASS_MINIMUM_DISTANCE;
     private static final ModConfigSpec.IntValue SONAR_GLASS_ACTIVATION_DISTANCE;
     private static final ModConfigSpec.EnumValue<SonarGlassGridStyle> SONAR_GLASS_GRID_STYLE;
+    private static final ModConfigSpec.EnumValue<SonarGlassColor> SONAR_GLASS_COLOR;
+    private static final ModConfigSpec.DoubleValue SONAR_GLASS_OPACITY;
     private static final ModConfigSpec.BooleanValue POINT_GAPS;
     private static final ModConfigSpec.BooleanValue BLOCK_SIZED_PIXELS;
     private static final ModConfigSpec.IntValue OLD_PIXEL_LIFETIME_TICKS;
@@ -38,6 +40,12 @@ public final class ClientConfig {
         SONAR_GLASS_GRID_STYLE = builder
                 .comment("Procedural grid projected through active sonar glass.")
                 .defineEnum("sonarGlass.gridStyle", SonarGlassGridStyle.WAVY_LINES);
+        SONAR_GLASS_COLOR = builder
+                .comment("Colour of the active glass projection. Independent of monitor palettes.")
+                .defineEnum("sonarGlass.color", SonarGlassColor.RED);
+        SONAR_GLASS_OPACITY = builder
+                .comment("Opacity of sonar lines and their glow, from 0.1 to 1.")
+                .defineInRange("sonarGlass.opacity", 1.0, 0.1, 1.0);
         POINT_GAPS = builder
                 .comment("Leave a visible gap between adjacent sonar return cells.")
                 .define("monitor.pointGaps", false);
@@ -92,6 +100,14 @@ public final class ClientConfig {
         return SONAR_GLASS_GRID_STYLE.get();
     }
 
+    public static SonarGlassColor sonarGlassColor() {
+        return SONAR_GLASS_COLOR.get();
+    }
+
+    public static float sonarGlassOpacity() {
+        return SONAR_GLASS_OPACITY.get().floatValue();
+    }
+
     public static boolean pointGaps() {
         return POINT_GAPS.get();
     }
@@ -124,6 +140,7 @@ public final class ClientConfig {
                             double sonarGlassMinimumDistance,
                             int sonarGlassActivationDistance,
                             SonarGlassGridStyle sonarGlassGridStyle,
+                            SonarGlassColor sonarGlassColor, double sonarGlassOpacity,
                             boolean pointGaps,
                             boolean blockSizedPixels,
                             int oldPixelLifetimeTicks, int mechanicalPixelLifetimeTicks,
@@ -137,6 +154,8 @@ public final class ClientConfig {
         SONAR_GLASS_ACTIVATION_DISTANCE.set(Math.max(1,
                 Math.min(128, sonarGlassActivationDistance)));
         SONAR_GLASS_GRID_STYLE.set(sonarGlassGridStyle);
+        SONAR_GLASS_COLOR.set(sonarGlassColor);
+        SONAR_GLASS_OPACITY.set(Math.clamp(sonarGlassOpacity, 0.1, 1.0));
         POINT_GAPS.set(pointGaps);
         BLOCK_SIZED_PIXELS.set(blockSizedPixels);
         OLD_PIXEL_LIFETIME_TICKS.set(Math.max(-1, Math.min(200, oldPixelLifetimeTicks)));

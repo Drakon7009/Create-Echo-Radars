@@ -3,12 +3,20 @@ package org.rassvet.create_echo_radars.content.glass;
 import com.happysg.radar.block.behavior.networks.NetworkData;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.event.level.ChunkWatchEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+import org.rassvet.create_echo_radars.content.sonar.SideScanGeometry.Emitters;
+import org.rassvet.create_echo_radars.content.sonar.SonarType;
 import org.rassvet.create_echo_radars.content.sonar.SonarBlockEntity;
 import org.rassvet.create_echo_radars.content.sonar.SonarBlock;
 import org.rassvet.create_echo_radars.content.summator.SonarSignalSummatorBlockEntity;
 
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +31,7 @@ public final class SonarGlassNetworkManager {
     private static final long REMAP_RETENTION_TICKS = 200;
     private static final Map<ServerLevel, SonarGlassNetworkManager> INSTANCES = new WeakHashMap<>();
     private final Map<Long, State> states = new HashMap<>();
+    private final Map<Long, Map<Long, VirtualGlassPayload>> virtualByChunk = new HashMap<>();
     private final Set<SonarSignalSummatorBlockEntity> summators =
             Collections.newSetFromMap(new WeakHashMap<>());
     private final Map<Long, SummatorLinkRemap.Move> glassMoves = new HashMap<>();
@@ -36,23 +45,29 @@ public final class SonarGlassNetworkManager {
         }
     }
 
+    public static void unload(ServerLevel level) {
+        synchronized (INSTANCES) {
+            INSTANCES.remove(level);
+        }
+    }
+
     public void tick(ServerLevel level) {
         long now = level.getGameTime();
         pruneMoves(glassMoves, now);
         pruneMoves(filtererMoves, now);
-        Set<Long> active = new HashSet<>();
         Map<Long, TreeMap<Long, SonarBlockEntity>> sourcesByDisplay = new HashMap<>();
-        Map<Long, SonarGlassBlockEntity> displays = new HashMap<>();
+        Map<Long, BlockEntity> displays = new HashMap<>();
+        Map<SonarBlockEntity, Emitters> sides = new HashMap<>();
         NetworkData network = NetworkData.get(level);
         for (NetworkData.Group group : network.getGroupsByFiltererView().values()) {
-            for (SonarBlockEntity sonar : org.rassvet.create_echo_radars.compat.RadarsApi.sonars(
-                    level, group.key.filtererPos())) {
-                if (!isLiveSource(level, sonar) || !sonar.isEmitterSubmerged()) continue;
-                for (BlockPos endpoint : group.monitorEndpoints) {
-                    SonarGlassBlockEntity display = displayEntity(level, endpoint);
-                    if (display == null) continue;
-                    addSource(sourcesByDisplay, displays, display, sonar);
-                }
+            if (group.monitorEndpoints.isEmpty()) continue;
+            var sonars = org.rassvet.create_echo_radars.compat.RadarsApi.sonars(level, group.key.filtererPos())
+                    .stream().filter(sonar -> isLiveSource(level, sonar, sides)).toList();
+            if (sonars.isEmpty()) continue;
+            for (BlockPos endpoint : group.monitorEndpoints) {
+                BlockEntity display = displayEntity(level, endpoint);
+                if (display == null) continue;
+                for (SonarBlockEntity sonar : sonars) addSource(sourcesByDisplay, displays, display, sonar);
             }
         }
 
@@ -60,12 +75,12 @@ public final class SonarGlassNetworkManager {
                 || summator.getLevel() != level);
         applyMoves(now);
         for (SonarSignalSummatorBlockEntity summator : List.copyOf(summators)) {
-            if (!summator.hasValidGlassTarget(level)) continue;
-            SonarGlassBlockEntity display = displayEntity(
-                    level, summator.glassTarget());
-            if (display == null) continue;
+            BlockPos target = summator.glassTarget();
+            if (target == null || !summator.hasValidGlassTarget(level)) continue;
+            BlockEntity display = level.getBlockEntity(target);
+            if (display == null || display.isRemoved()) continue;
             for (SonarBlockEntity sonar : summator.linkedSonars(level)) {
-                if (isLiveSource(level, sonar) && sonar.isEmitterSubmerged()) {
+                if (isLiveSource(level, sonar, sides)) {
                     addSource(sourcesByDisplay, displays, display, sonar);
                 }
             }
@@ -74,56 +89,86 @@ public final class SonarGlassNetworkManager {
         for (Map.Entry<Long, TreeMap<Long, SonarBlockEntity>> entry
                 : sourcesByDisplay.entrySet()) {
             long endpointKey = entry.getKey();
-            SonarGlassBlockEntity display = displays.get(endpointKey);
-            active.add(endpointKey);
+            BlockEntity display = displays.get(endpointKey);
             State state = states.computeIfAbsent(endpointKey,
                     ignored -> new State(now));
-            state.displayPos = display.getBlockPos().immutable();
-            if (state.disconnecting) {
+            BlockPos pos = display.getBlockPos();
+            boolean replaced = state.host.get() != display;
+            if (replaced) {
+                state.host = new WeakReference<>(display);
+                if (display instanceof SonarGlassBlockEntity) clearVirtual(level, pos);
+            }
+            if (replaced || state.disconnecting) {
                 state.disconnecting = false;
                 state.nextCycle = now;
             }
-            int signature = entry.getValue().keySet().hashCode();
-            state.sourcePositions = Set.copyOf(entry.getValue().keySet());
-            if (signature != state.sourceSignature) {
-                state.sourceSignature = signature;
+            if (!state.sourcePositions.equals(entry.getValue().keySet())) {
+                state.sourcePositions = Set.copyOf(entry.getValue().keySet());
                 state.nextCycle = now;
             }
             if (now >= state.nextCycle) {
-                List<SonarGlassState> displayStates = entry.getValue().values()
-                        .stream().map(SonarGlassState::from).toList();
-                display.acceptStates(displayStates, now);
+                var sources = entry.getValue().values().stream()
+                        .map(sonar -> SonarGlassState.from(sonar, sides.getOrDefault(sonar, Emitters.BOTH)));
+                if (display instanceof SonarGlassBlockEntity glass) {
+                    glass.acceptStates(sources.toList(), now);
+                } else {
+                    VirtualGlassPayload prior = replaced ? null : virtualDisplay(pos);
+                    var current = sources.limit(VirtualGlassPayload.MAX_STATES).toList();
+                    publish(level, new VirtualGlassPayload(level.dimension().location(), pos, now, -1,
+                            current, prior == null ? List.of() : prior.current()));
+                }
                 state.nextCycle = now + SonarGlassAnimation.CYCLE_TICKS;
+            } else if (!sides.isEmpty()) {
+                // Crossing the waterline can flip faces every tick. Never restart the other
+                // scanners' sweeps or retain a dry side for the rest of the 100-tick cycle.
+                if (display instanceof SonarGlassBlockEntity glass) {
+                    var current = glass.currentStates();
+                    var updated = updateSides(current, entry.getValue().values(), sides);
+                    if (updated != current) glass.updateEmitters(updated);
+                } else {
+                    var prior = virtualDisplay(pos);
+                    if (prior == null) continue;
+                    var updated = updateSides(prior.current(), entry.getValue().values(), sides);
+                    if (updated != prior.current()) publish(level, new VirtualGlassPayload(
+                            prior.dimension(), pos, prior.cycleStart(), -1, updated, prior.previous()));
+                }
             }
         }
 
         Iterator<Map.Entry<Long, State>> iterator = states.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<Long, State> entry = iterator.next();
-            if (active.contains(entry.getKey())) continue;
+            if (sourcesByDisplay.containsKey(entry.getKey())) continue;
             State state = entry.getValue();
-            BlockPos displayPos = state.displayPos == null
-                    ? BlockPos.of(entry.getKey()) : state.displayPos;
-            if (!(level.getBlockEntity(displayPos)
-                    instanceof SonarGlassBlockEntity glass)) {
+            BlockPos pos = BlockPos.of(entry.getKey());
+            BlockEntity display = displayEntity(level, pos);
+            if (display == null || display != state.host.get()) {
+                clearVirtual(level, pos);
                 iterator.remove();
                 continue;
             }
             if (!state.disconnecting) {
                 state.disconnecting = true;
                 state.disconnectStart = now;
-                glass.beginDisconnect(now);
+                if (display instanceof SonarGlassBlockEntity glass) {
+                    glass.beginDisconnect(now);
+                } else {
+                    VirtualGlassPayload prior = virtualDisplay(pos);
+                    if (prior != null) publish(level, new VirtualGlassPayload(prior.dimension(), pos,
+                            prior.cycleStart(), now, prior.current(), prior.previous()));
+                }
             } else if (now - state.disconnectStart
                     >= SonarGlassAnimation.DISCONNECT_FADE_TICKS) {
-                glass.clearState();
+                if (display instanceof SonarGlassBlockEntity glass) glass.clearState();
+                else clearVirtual(level, pos);
                 iterator.remove();
             }
         }
     }
 
     public void refreshNow(BlockPos endpoint, long now) {
-        states.computeIfAbsent(endpoint.asLong(), ignored -> new State(now));
-        for (State state : states.values()) state.nextCycle = now;
+        State state = states.get(endpoint.asLong());
+        if (state != null) state.nextCycle = now;
     }
 
     public void onSonarRemoved(ServerLevel level, BlockPos sonarPos) {
@@ -145,9 +190,10 @@ public final class SonarGlassNetworkManager {
                 state.nextCycle = level.getGameTime();
                 continue;
             }
-            BlockPos displayPos = state.displayPos == null
-                    ? BlockPos.of(entry.getKey()) : state.displayPos;
-            if (level.getBlockEntity(displayPos) instanceof SonarGlassBlockEntity glass) {
+            BlockPos displayPos = BlockPos.of(entry.getKey());
+            clearVirtual(level, displayPos);
+            if (level.isLoaded(displayPos)
+                    && level.getBlockEntity(displayPos) instanceof SonarGlassBlockEntity glass) {
                 glass.clearState();
             }
             iterator.remove();
@@ -209,45 +255,99 @@ public final class SonarGlassNetworkManager {
                 bestDistance = distance;
             }
         }
-        return best;
+        return best == null ? target.immutable() : best;
     }
 
     private static void addSource(
             Map<Long, TreeMap<Long, SonarBlockEntity>> sourcesByDisplay,
-            Map<Long, SonarGlassBlockEntity> displays,
-            SonarGlassBlockEntity display, SonarBlockEntity sonar) {
+            Map<Long, BlockEntity> displays,
+            BlockEntity display, SonarBlockEntity sonar) {
         long displayKey = display.getBlockPos().asLong();
         displays.put(displayKey, display);
         sourcesByDisplay.computeIfAbsent(displayKey, ignored -> new TreeMap<>())
                 .put(sonar.getBlockPos().asLong(), sonar);
     }
 
-    private static boolean isLiveSource(ServerLevel level, SonarBlockEntity sonar) {
-        return !sonar.isRemoved()
-                && level.getBlockState(sonar.getBlockPos()).getBlock() instanceof SonarBlock;
+    private static boolean isLiveSource(ServerLevel level, SonarBlockEntity sonar,
+                                        Map<SonarBlockEntity, Emitters> sides) {
+        if (sonar.isRemoved() || sonar.getLevel() != level || !level.isLoaded(sonar.getBlockPos())
+                || !(level.getBlockState(sonar.getBlockPos()).getBlock() instanceof SonarBlock))
+            return false;
+        if (sonar.getSonarType() != SonarType.SIDE_SCAN_D) return sonar.isEmitterSubmerged();
+        return sides.computeIfAbsent(sonar, SonarBlockEntity::activeSideEmitters) != Emitters.NONE;
     }
 
-    private static @Nullable SonarGlassBlockEntity displayEntity(
-            ServerLevel level, BlockPos endpoint) {
-        if (!SonarGlass.isGlass(level, endpoint)) return null;
-        if (level.getBlockEntity(endpoint) instanceof SonarGlassBlockEntity glass) {
-            return glass;
-        }
-        SonarGlassNetwork.Component component = SonarGlassNetwork.find(level, endpoint);
-        for (BlockPos pos : component.blocks()) {
-            if (level.getBlockEntity(pos) instanceof SonarGlassBlockEntity glass) {
-                return glass;
+    // Both lists use the same source-position order. A virtual display may have hit MAX_STATES.
+    private static List<SonarGlassState> updateSides(List<SonarGlassState> current,
+            Iterable<SonarBlockEntity> sources, Map<SonarBlockEntity, Emitters> sides) {
+        List<SonarGlassState> changed = null;
+        int index = 0;
+        for (var sonar : sources) {
+            if (index >= current.size()) break;
+            var old = current.get(index);
+            if (old.sonarType() == SonarType.SIDE_SCAN_D) {
+                var mask = sides.get(sonar);
+                if (mask != null && mask != old.sideEmitters()) {
+                    if (changed == null) changed = new ArrayList<>(current);
+                    changed.set(index, old.withEmitters(mask));
+                }
             }
+            index++;
         }
-        return null;
+        return changed == null ? current : changed;
+    }
+
+    private static @Nullable BlockEntity displayEntity(
+            ServerLevel level, BlockPos endpoint) {
+        // The link stays on the clicked part; the client builds the connected aperture.
+        // Resolving one host must not load a neighbouring chunk or flood-fill a window every tick.
+        if (!SonarGlass.isGlass(level, endpoint)) return null;
+        BlockEntity host = level.getBlockEntity(endpoint);
+        return host == null || host.isRemoved() ? null : host;
+    }
+
+    @Nullable VirtualGlassPayload virtualDisplay(BlockPos pos) {
+        var chunk = virtualByChunk.get(ChunkPos.asLong(pos));
+        return chunk == null ? null : chunk.get(pos.asLong());
+    }
+
+    private void publish(ServerLevel level, VirtualGlassPayload payload) {
+        virtualByChunk.computeIfAbsent(ChunkPos.asLong(payload.anchor()), ignored -> new HashMap<>())
+                .put(payload.anchor().asLong(), payload);
+        broadcast(level, payload);
+    }
+
+    private void clearVirtual(ServerLevel level, BlockPos pos) {
+        long key = ChunkPos.asLong(pos);
+        var chunk = virtualByChunk.get(key);
+        if (chunk == null || chunk.remove(pos.asLong()) == null) return;
+        if (chunk.isEmpty()) virtualByChunk.remove(key);
+        broadcast(level, new VirtualGlassPayload(level.dimension().location(), pos, 0, -1, List.of(), List.of()));
+    }
+
+    private static void broadcast(ServerLevel level, VirtualGlassPayload payload) {
+        if (level.players().isEmpty()) return;
+        for (var player : level.getChunkSource().chunkMap.getPlayers(new ChunkPos(payload.anchor()), false)) {
+            send(player, payload);
+        }
+    }
+
+    private static void send(ServerPlayer player, VirtualGlassPayload payload) {
+        if (player.connection.hasChannel(VirtualGlassPayload.TYPE)) PacketDistributor.sendToPlayer(player, payload);
+    }
+
+    /** Sent runs after the actual chunk packet, unlike Watch. No new scan or cycle is needed for a late joiner. */
+    public static void onChunkSent(ChunkWatchEvent.Sent event) {
+        var chunk = get(event.getLevel()).virtualByChunk.get(event.getPos().toLong());
+        if (chunk == null) return;
+        for (VirtualGlassPayload payload : chunk.values()) send(event.getPlayer(), payload);
     }
 
     private static final class State {
         private long nextCycle;
         private long disconnectStart;
         private boolean disconnecting;
-        private BlockPos displayPos;
-        private int sourceSignature;
+        private WeakReference<BlockEntity> host = new WeakReference<>(null);
         private Set<Long> sourcePositions = Set.of();
 
         private State(long nextCycle) { this.nextCycle = nextCycle; }

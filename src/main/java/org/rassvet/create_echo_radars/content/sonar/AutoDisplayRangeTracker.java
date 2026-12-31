@@ -14,6 +14,11 @@ final class AutoDisplayRangeTracker {
         currentRange = Math.max(1, initialRange);
     }
 
+    void reset(int configuredRange) {
+        detectedRanges.clear();
+        currentRange = Math.max(1, configuredRange);
+    }
+
     int update(int detectedRange, int configuredRange) {
         int safeConfiguredRange = Math.max(1, configuredRange);
         if (detectedRange <= 0) return Math.min(currentRange, safeConfiguredRange);

@@ -1,8 +1,11 @@
 package org.rassvet.create_echo_radars.content.sonar;
 
+import it.unimi.dsi.fastutil.ints.IntList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -10,8 +13,12 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BiFunction;
+import java.util.function.LongFunction;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SonarWorldSnapshotTest {
@@ -61,6 +68,96 @@ class SonarWorldSnapshotTest {
         assertFalse(cursor.isWaterSection(0,0,0)); // unknown chunk
         assertFalse(cursor.isWaterSection(-1,1,0)); // missing section means air
         assertFalse(cursor.isWaterSection(-1,0,0)); // one obstacle in water
+    }
+
+    @Test
+    void fillsButNeverExceedsThePendingColumnWindow() {
+        var sections = new LongOpenHashSet();
+        for (int x = 0; x < 12; x++) {
+            sections.add(SectionPos.asLong(x, 0, 0));
+            sections.add(SectionPos.asLong(x, 1, 0));
+        }
+        var used = new LongOpenHashSet();
+        var reads = new HashMap<Long, CompletableFuture<SonarChunkReader.ChunkSnapshot>>();
+        for (int round = 0; round < 4; round++) {
+            var result = SonarChunkReader.prepareSnapshot(sections, used, key -> null,
+                    key -> reads.computeIfAbsent(key, k -> new CompletableFuture<>()),
+                    (loaded, ys) -> fail("No loaded chunks in this fixture"), 4);
+            assertEquals(round == 3, result.isPresent());
+            assertEquals(Math.min(12, 4 * (round + 1)), reads.size());
+            assertEquals(12, used.size());
+            reads.values().forEach(r -> r.complete(new SonarChunkReader.ChunkSnapshot(Map.of(), true)));
+        }
+    }
+
+    @Test
+    void waitsForDiskBeforeCopyingAndUsesTheCurrentTickForLoadedSections() {
+        var sections = new LongOpenHashSet();
+        for (int x : new int[]{-3, 5}) {
+            sections.add(SectionPos.asLong(x, -1, 0));
+            sections.add(SectionPos.asLong(x, 0, 0));
+        }
+        var usedChunks = new LongOpenHashSet();
+        var source = palette(Blocks.WATER.defaultBlockState());
+        var pending = new CompletableFuture<SonarChunkReader.ChunkSnapshot>();
+        var columns = new ArrayList<Long>();
+        // Make the first column live and the second one pending regardless of map iteration order.
+        LongFunction<PalettedContainer<BlockState>> findLoaded = key -> {
+            if (!columns.contains(key)) columns.add(key);
+            return key == columns.getFirst() ? source : null;
+        };
+        var copies = new ArrayList<IntList>();
+        BiFunction<PalettedContainer<BlockState>, IntList, SonarChunkReader.ChunkSnapshot> copy =
+                (live, ys) -> {
+                    copies.add(ys);
+                    return new SonarChunkReader.ChunkSnapshot(
+                            Map.of(0, SonarChunkReader.SectionSnapshot.copy(live)), true);
+                };
+        for (int tick = 0; tick < 3; tick++) {
+            assertTrue(SonarChunkReader.prepareSnapshot(sections, usedChunks, findLoaded, key -> pending, copy, 2)
+                    .isEmpty());
+        }
+        assertEquals(2, usedChunks.size());
+        assertTrue(copies.isEmpty());
+        var unavailable = new SonarChunkReader.ChunkSnapshot(Map.of(), false);
+        assertTrue(SonarChunkReader.prepareSnapshot(sections, usedChunks, findLoaded,
+                key -> CompletableFuture.completedFuture(unavailable), copy, 2).isEmpty());
+        assertTrue(copies.isEmpty());
+
+        source.set(0, 0, 0, Blocks.STONE.defaultBlockState());
+        pending.complete(new SonarChunkReader.ChunkSnapshot(Map.of(), true));
+        var snapshot = SonarChunkReader.prepareSnapshot(sections, usedChunks, findLoaded, key -> pending, copy, 2)
+                .orElseThrow();
+        assertEquals(1, copies.size());
+        assertEquals(2, copies.getFirst().size());
+        assertTrue(copies.getFirst().contains(-1));
+        assertTrue(copies.getFirst().contains(0));
+        source.set(0, 0, 0, Blocks.AIR.defaultBlockState());
+        var cursor = snapshot.cursor();
+        assertEquals(SonarChunkReader.CellType.OBSTACLE, cursor.probe(ChunkPos.getX(columns.getFirst()) * 16, 0, 0).type());
+        assertEquals(SonarChunkReader.CellType.AIR_BOUNDARY, cursor.probe(ChunkPos.getX(columns.getLast()) * 16, 0, 0).type());
+    }
+
+    @Test
+    void cursorKeepsColumnsDistinctAcrossVerticalStepsAndCollidingChunkKeys() {
+        var water = SonarChunkReader.SectionSnapshot.copy(palette(Blocks.WATER.defaultBlockState()));
+        var stone = SonarChunkReader.SectionSnapshot.copy(palette(Blocks.STONE.defaultBlockState()));
+        Map<Long, SonarChunkReader.ChunkSnapshot> columns = new HashMap<>();
+        for (int i = -32; i <= 32; i++) {
+            // Every (i, i) has the same boxed Long hash, including (0, 0).
+            columns.put(ChunkPos.asLong(i, i), new SonarChunkReader.ChunkSnapshot(
+                    Map.of(-1, (i & 1) == 0 ? water : stone, 0, (i & 1) == 0 ? stone : water), true));
+        }
+        var snapshot = new SonarChunkReader.SonarWorldSnapshot(columns);
+        columns.clear();
+        var cursor = snapshot.cursor();
+        for (int i = -32; i <= 32; i++) {
+            assertEquals((i & 1) == 0, cursor.isWaterSection(i, -1, i));
+            assertEquals((i & 1) != 0, cursor.isWaterSection(i, 0, i));
+            assertEquals(SonarChunkReader.CellType.AIR_BOUNDARY, cursor.probe(i * 16, 16, i * 16).type());
+            assertEquals(SonarChunkReader.CellType.UNKNOWN, cursor.probe(i * 16, 16, i * 16 + 16).type());
+            assertEquals(SonarChunkReader.CellType.UNKNOWN, cursor.probe(i * 16, -1, i * 16 + 16).type());
+        }
     }
 
     @Test

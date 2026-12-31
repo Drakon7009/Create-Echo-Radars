@@ -4,15 +4,12 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ContainerLevelAccess;
 import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.phys.Vec3;
 import org.rassvet.create_echo_radars.CreateEchoRadars;
 
 public class SonarMenu extends AbstractContainerMenu {
     private final SonarBlockEntity sonar;
-    private final ContainerLevelAccess access;
     private final DataSlot range = DataSlot.standalone();
     private final DataSlot sector = DataSlot.standalone();
     private final DataSlot verticalSector = DataSlot.standalone();
@@ -22,14 +19,13 @@ public class SonarMenu extends AbstractContainerMenu {
     private final DataSlot mirrorDisplay = DataSlot.standalone();
 
     public SonarMenu(int containerId, Inventory inventory, RegistryFriendlyByteBuf buffer) {
-        this(containerId, inventory, (SonarBlockEntity) inventory.player.level().getBlockEntity(buffer.readBlockPos()));
+        this(containerId, inventory, inventory.player.level().getBlockEntity(buffer.readBlockPos())
+                instanceof SonarBlockEntity target ? target : null);
     }
 
     public SonarMenu(int containerId, Inventory inventory, SonarBlockEntity sonar) {
         super(CreateEchoRadars.SONAR_MENU.get(), containerId);
         this.sonar = sonar;
-        this.access = sonar == null ? ContainerLevelAccess.NULL :
-                ContainerLevelAccess.create(sonar.getLevel(), sonar.getBlockPos());
         addDataSlot(range);
         addDataSlot(sector);
         addDataSlot(verticalSector);
@@ -83,8 +79,7 @@ public class SonarMenu extends AbstractContainerMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        return sonar != null && !sonar.isRemoved()
-                && player.distanceToSqr(Vec3.atCenterOf(sonar.getBlockPos())) <= 64;
+        return sonar != null && sonar.canConfigure(player);
     }
 
     @Override

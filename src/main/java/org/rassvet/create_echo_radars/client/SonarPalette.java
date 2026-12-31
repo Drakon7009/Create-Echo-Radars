@@ -18,7 +18,18 @@ public enum SonarPalette {
             new Stop(0, 0, 0.08f, 0.22f),
             new Stop(0.45f, 0, 0.35f, 0.82f),
             new Stop(0.78f, 0.1f, 0.88f, 1),
-            new Stop(1, 0.86f, 1, 1));
+            new Stop(1, 0.86f, 1, 1)),
+    AMBER(
+            new Rgb(0.043f, 0.019f, 0.002f),
+            new Stop(0, 0.14f, 0.045f, 0.005f),
+            new Stop(0.42f, 0.66f, 0.31f, 0.035f),
+            new Stop(0.78f, 1, 0.70f, 0.16f),
+            new Stop(1, 1, 0.97f, 0.77f)),
+    MONO(
+            new Rgb(0.015f, 0.015f, 0.015f),
+            new Stop(0, 0.11f, 0.11f, 0.11f),
+            new Stop(0.5f, 0.53f, 0.53f, 0.53f),
+            new Stop(1, 1, 1, 1));
 
     private final Rgb background;
     private final Stop[] stops;
@@ -54,6 +65,11 @@ public enum SonarPalette {
     }
 
     public record Rgb(float red, float green, float blue) {
+        /** Match VertexConsumer.setColor(float, float, float, float), which truncates channels. */
+        int opaqueVertexColor() {
+            return 0xff000000 | (int) (red * 255) << 16 | (int) (green * 255) << 8 | (int) (blue * 255);
+        }
+
         public int argb(int alpha) {
             int r = Math.round(red * 255);
             int g = Math.round(green * 255);

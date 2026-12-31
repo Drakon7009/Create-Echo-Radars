@@ -5,6 +5,9 @@ uniform mat4 InverseViewProjection;
 uniform vec3 CameraPosition;
 uniform float MinRenderDistance;
 uniform int GridStyle;
+uniform vec3 GridCore;
+uniform vec3 GridGlow;
+uniform float GridOpacity;
 uniform vec2 ScreenSize;
 uniform float CycleAge;
 uniform float Disconnect;
@@ -41,6 +44,8 @@ bool selectSonarSurface(vec2 uv, float opaqueDepth,
                         out vec3 worldPosition) {
     float cutoutDepth = texture(CutoutDepthSampler, uv).r;
     float sceneDepth = texture(SceneDepthSampler, uv).r;
+    // A solid surface between the camera and this pane cannot receive its projection.
+    if (sceneDepth + 0.000001 < gl_FragCoord.z) return false;
     bool hasOpaque = opaqueDepth < 0.999999;
     bool hasCutout = cutoutDepth < 0.999999;
     bool hasScene = sceneDepth < 0.999999;
@@ -104,18 +109,7 @@ bool insideVolume(vec3 worldPosition, vec3 origin,
         return elevation <= verticalSector * 0.5;
     }
 
-    // Side-scan sonar uses two downward-looking lobes.
-    if (sonarType == 2) {
-        const float diagonal = 0.70710678118;
-        vec3 direction = relative / distanceToSonar;
-        vec3 leftCenter = normalize(-right * diagonal - up * diagonal);
-        vec3 rightCenter = normalize(right * diagonal - up * diagonal);
-        float halfDiagonal = min(89.0,
-            length(vec2(horizontalSector, verticalSector)) * 0.5);
-        float threshold = cos(halfDiagonal / DEG);
-        return dot(direction, leftCenter) >= threshold
-            || dot(direction, rightCenter) >= threshold;
-    }
+    // Each wet side-scan face already has its own origin and pitched, rolled basis.
 
     if (horizontalLength < 0.00001) {
         return false;
@@ -262,7 +256,38 @@ vec2 isometricCubes(vec2 worldUv) {
     return vec2(core, glow);
 }
 
-vec2 gridPattern(vec2 worldUv) {
+// Thin one-block reference lines. Every fourth line is prominent and the crosses
+// remain fixed on the terrain, even when the viewer walks along the window.
+vec2 surveyGrid(vec2 uv) {
+    vec2 d = abs(fract(uv + 0.5) - 0.5);
+    vec2 aa = clamp(fwidth(uv), vec2(0.001), vec2(0.09));
+    vec2 fine = 1.0 - smoothstep(vec2(0.006), vec2(0.006) + aa, d);
+    vec2 dm = abs(fract(uv * 0.25 + 0.5) - 0.5) * 4.0;
+    vec2 major = 1.0 - smoothstep(vec2(0.014), vec2(0.014) + aa, dm);
+    vec2 halo = 1.0 - smoothstep(vec2(0.028), vec2(0.064) + aa, dm);
+    float crossMark = max(fine.x * (1.0 - smoothstep(0.07, 0.10, d.y)),
+                          fine.y * (1.0 - smoothstep(0.07, 0.10, d.x)));
+    float core = max(max(major.x, major.y), max(crossMark, max(fine.x, fine.y) * 0.36));
+    return vec2(core, max(halo.x, halo.y) * 0.75);
+}
+
+// True slant range from the transmitting head, with a bright line every ten blocks.
+vec2 rangeRings(float metres, vec2 uv) {
+    float aa = clamp(fwidth(metres), 0.002, 0.12);
+    float minor = abs(fract(metres * 0.5 + 0.5) - 0.5) * 2.0;
+    float major = abs(fract(metres * 0.1 + 0.5) - 0.5) * 10.0;
+    float core = max(0.68 * (1.0 - smoothstep(0.012, 0.012 + aa, minor)),
+                     1.0 - smoothstep(0.032, 0.032 + aa, major));
+    float glow = 1.0 - smoothstep(0.028, 0.090 + aa, minor);
+    // Reference dots keep a flat surface readable between adjacent rings.
+    float dotRadius = length(fract(uv + 0.5) - 0.5);
+    float dots = 1.0 - smoothstep(0.017, 0.017 + min(0.05, length(fwidth(uv))), dotRadius);
+    return vec2(max(core, dots * 0.80), glow);
+}
+
+vec2 gridPattern(vec2 worldUv, float metres) {
+    if (GridStyle == 3) return surveyGrid(worldUv);
+    if (GridStyle == 4) return rangeRings(metres, worldUv);
     if (GridStyle == 0) return triangleMesh(worldUv);
     if (GridStyle == 2) return isometricCubes(worldUv);
     return wavyLines(worldUv);
@@ -301,16 +326,15 @@ void main() {
     vec3 dx = dFdx(worldPosition);
     vec3 dy = dFdy(worldPosition);
     vec3 normal = normalize(cross(dx, dy));
-    vec2 mesh = gridPattern(surfaceCoordinates(worldPosition, normal));
+    float metres = distance(worldPosition, inCurrent ? CurrentOrigin : PreviousOrigin);
+    vec2 mesh = gridPattern(surfaceCoordinates(worldPosition, normal), metres);
     float lineAlpha = min(1.0, mesh.x * 0.92 + mesh.y * 0.24);
     float distanceFade = mix(1.0, 0.62, currentDistance);
-    float alpha = lineAlpha * scanAlpha * distanceFade;
+    float alpha = lineAlpha * scanAlpha * distanceFade * GridOpacity;
     if (alpha < 0.003) {
         discard;
     }
 
-    vec3 glowColor = vec3(1.0, 0.075, 0.055);
-    vec3 coreColor = vec3(1.0, 0.30, 0.24);
-    vec3 color = mix(glowColor, coreColor, mesh.x);
+    vec3 color = mix(GridGlow, GridCore, mesh.x);
     fragColor = vec4(color, alpha);
 }

@@ -1,6 +1,7 @@
 package org.rassvet.create_echo_radars.client;
 
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 import org.rassvet.create_echo_radars.CreateEchoRadars;
@@ -88,6 +89,31 @@ final class SonarGlassDepthCapture {
         sceneValid = false;
     }
 
+    static void release() {
+        RenderSystem.assertOnRenderThread();
+        invalidate();
+        if (opaqueTarget == null && cutoutTarget == null && sceneTarget == null) return;
+        // TextureTarget.destroyBuffers unbinds the active texture and both framebuffers.
+        // Keep Minecraft's (or a shader pack's) active render pass intact on a level switch.
+        int read = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int draw = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int texture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            destroyTargets();
+        } finally {
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, GL30.glIsFramebuffer(read) ? read : 0);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, GL30.glIsFramebuffer(draw) ? draw : 0);
+            GlStateManager._bindTexture(GL11.glIsTexture(texture) ? texture : 0);
+        }
+    }
+
+    private static void destroyTargets() {
+        if (opaqueTarget != null) opaqueTarget.destroyBuffers();
+        if (cutoutTarget != null) cutoutTarget.destroyBuffers();
+        if (sceneTarget != null) sceneTarget.destroyBuffers();
+        opaqueTarget = cutoutTarget = sceneTarget = null;
+    }
+
     static int opaqueTextureId() {
         if (!hasOpaqueDepth()) {
             throw new IllegalStateException("Sonar glass depth capture is unavailable");
@@ -128,13 +154,11 @@ final class SonarGlassDepthCapture {
                 && opaqueTarget.width == width && opaqueTarget.height == height
                 && cutoutTarget.width == width && cutoutTarget.height == height
                 && sceneTarget.width == width && sceneTarget.height == height) return;
-        if (opaqueTarget != null) opaqueTarget.destroyBuffers();
-        if (cutoutTarget != null) cutoutTarget.destroyBuffers();
-        if (sceneTarget != null) sceneTarget.destroyBuffers();
+        invalidate();
+        destroyTargets();
         opaqueTarget = new TextureTarget(width, height, true, Minecraft.ON_OSX);
         cutoutTarget = new TextureTarget(width, height, true, Minecraft.ON_OSX);
         sceneTarget = new TextureTarget(width, height, true, Minecraft.ON_OSX);
-        invalidate();
     }
 
     private record CaptureSource(

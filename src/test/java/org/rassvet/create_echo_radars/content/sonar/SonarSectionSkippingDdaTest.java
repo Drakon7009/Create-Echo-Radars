@@ -42,6 +42,48 @@ class SonarSectionSkippingDdaTest {
     }
 
     @Test
+    void longTransparentRunsCatchUpVoxelAxesAtTiesAndRangeEndpoints() {
+        // Cross many sections before the first opaque cell. On a diagonal
+        // the first step out of the box can leave two other axes exactly tied.
+        for (int x = -2; x <= 2; x++) for (int y = -2; y <= 2; y++)
+            for (int z = -2; z <= 2; z++) {
+                if (x == 0 && y == 0 && z == 0) continue;
+                double length = Math.sqrt(x * x + y * y + z * z);
+                double dx = x / length, dy = y / length, dz = z / length;
+                for (double start : new double[]{-16, -0.5, 0, 0.5, 16}) {
+                    List<SonarVoxelDda.Cell> expected = new ArrayList<>();
+                    ReferenceVoxelDda.traceCells(start, start, start, dx, dy, dz, 0, 512,
+                            (vx, vy, vz, distance, incidence) -> {
+                                if (insideWaterBox(vx >> 4, vy >> 4, vz >> 4)) return true;
+                                expected.add(new SonarVoxelDda.Cell(vx, vy, vz, distance, incidence));
+                                return false;
+                            });
+                    assertEquals(1, expected.size());
+                    double end = expected.getFirst().distance();
+                    List<SonarVoxelDda.Cell> actual = new ArrayList<>();
+                    var visitor = new SonarSectionSkippingDda.Visitor() {
+                        public boolean skipSection(int sx, int sy, int sz) {
+                            return insideWaterBox(sx, sy, sz);
+                        }
+
+                        public boolean visit(int vx, int vy, int vz, double distance, double incidence) {
+                            actual.add(new SonarVoxelDda.Cell(vx, vy, vz, distance, incidence));
+                            return false;
+                        }
+                    };
+                    SonarSectionSkippingDda.trace(start, start, start, dx, dy, dz, 0, Math.nextDown(end), visitor);
+                    assertTrue(actual.isEmpty());
+                    SonarSectionSkippingDda.trace(start, start, start, dx, dy, dz, 0, end, visitor);
+                    assertEquals(expected, actual);
+                }
+            }
+    }
+
+    private static boolean insideWaterBox(int x, int y, int z) {
+        return x >= -12 && x < 12 && y >= -12 && y < 12 && z >= -12 && z < 12;
+    }
+
+    @Test
     void emptyIntervalAndStationaryTransparentRayTerminate() {
         SonarSectionSkippingDda.Visitor visitor = new SonarSectionSkippingDda.Visitor() {
             public boolean skipSection(int x, int y, int z) { return true; }

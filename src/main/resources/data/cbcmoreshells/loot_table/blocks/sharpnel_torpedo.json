@@ -1,0 +1,35 @@
+{
+  "neoforge:conditions": [
+    {
+      "type": "neoforge:mod_loaded",
+      "modid": "cbcmoreshells"
+    }
+  ],
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "rolls": 1,
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "cbcmoreshells:sharpnel_torpedo",
+          "functions": [
+            {
+              "function": "minecraft:copy_name",
+              "source": "block_entity"
+            },
+            {
+              "function": "minecraft:copy_components",
+              "source": "block_entity",
+              "include": [
+                "createbigcannons:fuze",
+                "createbigcannons:tracer"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "random_sequence": "cbcmoreshells:blocks/sharpnel_torpedo"
+}

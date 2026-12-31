@@ -24,6 +24,10 @@ public final class MechanicalFrameWindow<T> {
         while (entries.size() > maximumSize) entries.removeFirst();
     }
 
+    public void clear() {
+        entries.clear();
+    }
+
     public boolean prune(long currentTick) {
         boolean changed = false;
         while (!entries.isEmpty()

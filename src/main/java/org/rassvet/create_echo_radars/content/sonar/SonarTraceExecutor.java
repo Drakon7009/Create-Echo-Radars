@@ -19,11 +19,21 @@ final class SonarTraceExecutor {
         int configured = ServerConfig.traceWorkerThreads();
         synchronized (LOCK) {
             if (executor == null || threadCount != configured) {
-                if (executor != null) executor.shutdownNow();
+                // Draining lets queued CompletableFutures finish after a live config change.
+                // shutdownNow() drops queued suppliers and leaves their parent scan waiting.
+                if (executor != null) executor.shutdown();
                 threadCount = configured;
                 executor = Executors.newFixedThreadPool(configured, new SonarThreadFactory());
             }
             return executor;
+        }
+    }
+
+    static void shutdown() {
+        synchronized (LOCK) {
+            if (executor != null) executor.shutdown();
+            executor = null;
+            threadCount = 0;
         }
     }
 

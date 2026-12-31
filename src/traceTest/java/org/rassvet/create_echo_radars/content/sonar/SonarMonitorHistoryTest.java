@@ -12,6 +12,86 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Exercises the actual renderer history, including packet and animation resets. */
 class SonarMonitorHistoryTest {
     @Test
+    void depthMapIsReusedUntilANewPingOrLossOfWater() throws Exception {
+        Object h = history();
+        SonarFrame a = ping(1, 10, 40);
+        var first = snapshot(SonarType.ECHO_SOUNDER_A, false, List.of(a));
+        set(h, first);
+        Object map = call(h, "depthMap", new Class<?>[]{});
+        set(h, first);
+        set(h, snapshot(SonarType.ECHO_SOUNDER_A, false, List.of()));
+        assertSame(map, call(h, "depthMap", new Class<?>[]{}));
+        assertEquals(List.of(a), frames(h));
+        SonarFrame b = ping(2, 20, 12);
+        set(h, snapshot(SonarType.ECHO_SOUNDER_A, false, List.of(b)));
+        Object next = call(h, "depthMap", new Class<?>[]{});
+        assertNotSame(map, next);
+        assertEquals(List.of(b), frames(h));
+        set(h, snapshot(SonarType.ECHO_SOUNDER_A, true, List.of(b)));
+        assertTrue(frames(h).isEmpty());
+        var dry = call(h, "depthMap", new Class<?>[]{});
+        assertNotSame(next, dry);
+        assertTrue(Float.isNaN((float) call(dry, "centralDepth", new Class<?>[]{})));
+    }
+
+    @Test
+    void waterfallRangeUsesOnlyRowsStillOnScreen() throws Exception {
+        Object h = history();
+        set(h, snapshot(SonarType.SIDE_SCAN_D, false, List.of(ping(1, 10, 80), ping(2, 100, 19))));
+        Object first = window(h, 8, 209);
+        assertSame(first, window(h, 8, 209));
+        assertEquals(80, call(first, "range", new Class<?>[]{}));
+        assertEquals(19, call(window(h, 1, 209), "range", new Class<?>[]{}));
+        assertEquals(19, call(window(h, 8, 210), "range", new Class<?>[]{}));
+        assertEquals(64, call(window(h, 8, 300), "range", new Class<?>[]{}));
+    }
+
+    @Test
+    void interruptedSweepsDoNotAccumulateAnimationsOrWaterfallRows() throws Exception {
+        Object h = history();
+        for (int i = 1; i <= 512; i++) {
+            var f = new SonarFrame(i, i, 0, false, 0.5f, ping(i, i, 20).returns());
+            set(h, snapshot(SonarType.SIDE_SCAN_D, false, List.of(f)));
+            reveal(h, f, i);
+            window(h, 8, i);
+        }
+        for (String name : List.of("revealStates", "sideScanFrames")) {
+            var field = h.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            assertEquals(1, ((java.util.Map<?, ?>) field.get(h)).size(), name);
+        }
+    }
+
+    @Test
+    void completedSweepReleasesThePreviousFrameWhilePreservingPendingOnes() throws Exception {
+        Object h = history();
+        for (int i = 1; i <= 256; i++) {
+            update(h, List.of(ping(i, i * 10, 13)), Vec3.ZERO);
+            call(h, "markFullyRefreshed", new Class<?>[]{long.class}, (long) i);
+        }
+        update(h, List.of(ping(257, 2570, 20), frame(258, 2580, false)), Vec3.ZERO);
+        assertEquals(List.of(256L, 257L, 258L), frames(h).stream().map(SonarFrame::epoch).toList());
+    }
+
+    private static SonarFrame ping(long id, long tick, int range) {
+        return new SonarFrame(id, tick, tick + 1, true,
+                List.of(new SonarReturn(0, range - 1, 0, range / 128f, 0.7f)));
+    }
+
+    private static Object window(Object h, int rows, long tick) throws Exception {
+        return call(h, "sideWindow", new Class<?>[]{int.class, long.class, int.class}, rows, tick, 64);
+    }
+
+    private static void set(Object h, SonarMonitorSnapshot snapshot) throws Exception {
+        call(h, "update", new Class<?>[]{SonarMonitorSnapshot.class}, snapshot);
+    }
+
+    private static SonarMonitorSnapshot snapshot(SonarType type, boolean dry, List<SonarFrame> frames) {
+        return new SonarMonitorSnapshot(frames, 128, 64, 90, 30, 64, type, 0, 0, 0, true, false, dry,
+                Vec3.ZERO, new Vec3(0, 0, -1), new Vec3(1, 0, 0), new Vec3(0, 1, 0));
+    }
+
+    @Test
     void movementAndEmptyUpdatesDoNotClearThePreviousSweep() throws Exception {
         Object history = history();
         SonarFrame completed = frame(1, 10, true);
